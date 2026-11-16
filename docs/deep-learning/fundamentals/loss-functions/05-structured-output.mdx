@@ -1,0 +1,397 @@
+---
+sidebar_position: 6
+title: "Structured Output: Alignment Marginalization and Set Matching"
+description: "CTC and Hungarian matching: marginalizing alignments on variable-length sequences and unordered sets."
+---
+
+# Structured Output: Alignment Marginalization and Set Matching
+
+Many tasks produce **structured (not one-to-one bound)** outputs: not a scalar, a per-pixel mask, or boxes bound to a fixed geometric grid, but a **variable-length sequence** (speech and handwriting, $\mathbf{x}_{1:T} \to \mathbf{y}_{1:U}$) or an **unordered object set** (end-to-end detection, $\mathbf{x} \to \{\hat{y}_i\}_{i=1}^N$).
+
+Every loss in the previous four notes—pointwise regression, per-pixel classification, or anchor-based detection—assumes **the $i$-th model output binds directly to the $i$-th label**.
+
+Once the task has a nontrivial topology, that pointwise correspondence fails. Two concrete cases:
+
+- **Variable-length sequence prediction (speech and text).** Three seconds of audio yield $T = 300$ frame features; the transcript may be five letters (`hello`). Speech rate and pauses vary, so it is unknown whether frame $127$ is `e` or `l`. Prediction and label differ in length, and local time alignment is unknown a priori.
+- **Unordered set prediction (end-to-end detection).** In Transformer set detectors (DETR), the decoder predicts $N = 100$ boxes in parallel from object queries, while the image may contain three objects. The output is an unordered set with permutation invariance. Prediction $1$ does not correspond to ground-truth box $1$.
+
+Pointwise $\ell(\hat{y}_i, y_i)$ cannot be written when correspondence is unset.
+
+The defining feature of structured prediction: **the input–output correspondence itself is an unobserved latent structure.** The loss must eliminate that latent correspondence before it can measure error and send updates.
+
+Two common elimination strategies—sum versus extremum:
+
+1. For monotone 1-D temporal alignment, **CTC** (Section 1) soft-eliminates by marginalizing all legal paths with the forward–backward algorithm.
+2. For high-dimensional unordered sets, **DETR set-matching loss** (Section 2) hard-eliminates by taking a minimum over the discrete permutation group with the Hungarian algorithm.
+
+## Sequence alignment: CTC
+
+:::info[At a Glance]
+**CTC (Connectionist Temporal Classification)**
+
+- **Definition:** $L_{\mathrm{CTC}} = -\log \sum_{\boldsymbol{\pi} \in \mathcal{B}^{-1}(\mathbf{y})} \prod_{t=1}^T p(\pi_t \mid \mathbf{x})$. Each of $T$ frames emits a symbol, forming a path $\boldsymbol{\pi}$ of length $T$. The alphabet includes a blank $\varnothing$. Folding $\mathcal{B}$ first merges adjacent repeats, then deletes $\varnothing$ (e.g. `h e l ∅ l o` folds to `hello`). $\mathcal{B}^{-1}(\mathbf{y})$ is the set of legal paths that fold to $\mathbf{y}$; the loss is the negative log of their joint probability sum.
+- **Optimum:** maximize the total aligned posterior $p(\mathbf{y} \mid \mathbf{x})$ so that all legal paths folding to the correct text have total probability near $1$. No frame is forced to a letter; alignment emerges during training.
+- **Design:** audio frames greatly outnumber characters, and local alignment is unknown. CTC treats alignment as a discrete latent and sums over legal paths. Blank is required to distinguish a stretched pronunciation from a true repeated character (double `l` in `hello`). Path count explodes exponentially in time; forward–backward DP reduces the sum to $\mathcal{O}(T \cdot U)$ for label length $U$.
+- **Scope:** tasks where input and output are time-monotone and the input is much longer (ASR, handwriting, OCR). Frames are conditionally independent given the input; linguistic transitions among output characters are not modeled. The 1-D monotone topology does not extend to unordered set prediction.
+:::
+
+Before Connectionist Temporal Classification (CTC; Graves et al., 2006), speech and cursive handwriting typically used HMMs and DTW, or costly, subjective frame-level human alignment.
+
+CTC's starting point: if no single spatiotemporal alignment is known to be uniquely true, treat the alignment path as an unobserved discrete **latent variable** and **marginalize** every legal path that folds to the true label.
+
+The input is a length-$T$ feature sequence $\mathbf{x} = (x_1, x_2, \dots, x_T)$. The vocabulary is $\mathcal{V}$; emit symbols from $\mathcal{V}' = \mathcal{V} \cup \{\varnothing\}$. At each $t \in \{1, \dots, T\}$ the model outputs $p(\pi_t \mid \mathbf{x})$ on $\mathcal{V}'$. Sampling yields a length-$T$ **alignment path** $\boldsymbol{\pi} = (\pi_1, \pi_2, \dots, \pi_T) \in \mathcal{V}'^T$. The path space is $\mathcal{V}'^T$.
+
+Assuming frame outputs are conditionally independent given the full input $\mathbf{x}$, a path factors as
+
+$$
+p(\boldsymbol{\pi} \mid \mathbf{x}) = \prod_{t=1}^T p(\pi_t \mid \mathbf{x})
+$$
+
+The step probability is $p(\pi_t \mid \mathbf{x})$, not $p(\pi_t \mid x_t)$. Each step depends on the full input sequence, but steps are independent given that input. A single frame is incomplete; the network (bidirectional RNN or self-attention encoder) must see full-sequence context. Conditional independence is the premise that later DP can factor path probabilities exactly.
+
+The needed sequence is usually much shorter than $T$. To map a length-$T$ path to a length-$U$ ($U \le T$) character sequence $\mathbf{y} = (y_1, \dots, y_U)$, CTC defines a deterministic **folding map** $\mathcal{B}$: merge adjacent repeats, then drop all blanks $\varnothing$.
+
+The preimage $\mathcal{B}^{-1}(\mathbf{y})$ is every legal path that folds to $\mathbf{y}$. CTC is the negative log of that marginalized joint:
+
+$$
+L_{\mathrm{CTC}} = -\log p(\mathbf{y} \mid \mathbf{x}) = -\log \sum_{\boldsymbol{\pi} \in \mathcal{B}^{-1}(\mathbf{y})} p(\boldsymbol{\pi} \mid \mathbf{x}) = -\log \sum_{\boldsymbol{\pi} \in \mathcal{B}^{-1}(\mathbf{y})} \prod_{t=1}^T p(\pi_t \mid \mathbf{x})
+$$
+
+Three linked questions: how is the legal alignment space defined? how large is it? how are the sum and the gradient computed efficiently?
+
+### Alignment rules: blank and folding
+
+$\mathcal{B}$ merges consecutive repeats then strips blank. Blank is not an engineering patch; it is required for continuous pronunciation versus variable-length output.
+
+If the map only merged repeats, language-native doubled letters (`hello`'s two `l`s) would be indistinguishable from a single letter held across many frames. `h-e-l-l-l-o` would collapse to `helo`.
+
+Blank isolates:
+
+- Path `h - e - l - l - l - o` merges to `helo`.
+- Path `h - e - l - ∅ - l - o` inserts a silent transition between the two `l`s and folds to `hello`.
+
+With blank, the model can hold a character while a sound lasts, emit blank between characters, or emit blank in pauses—alignment freedom without phoneme-level human cuts.
+
+### Marginalization: temporal dynamic programming
+
+Legal preimages $\mathcal{B}^{-1}(\mathbf{y})$ are defined. How large is that set, and how is the sum done in polynomial time?
+
+For length $T$ and alphabet $|\mathcal{V}'|$, the full path space has size $|\mathcal{V}'|^T$. Even under $\mathcal{B}(\boldsymbol{\pi}) = \mathbf{y}$, legal paths still explode exponentially in $T$. Seconds of audio with hundreds of frames can have billions of legal alignments; enumeration is infeasible.
+
+The explosion is tractable because 1-D time has two properties:
+
+1. **Conditional independence of outputs given the input:** emission at $t$ depends only on $\mathbf{x}$; given $\mathbf{x}$, times are independent. The factored path has no higher-order cross-time coupling.
+2. **Strictly monotone time and locally finite transitions:** folding only advances a character or stays. From $t-1$ to $t$, a state comes from itself, the previous state, or (between non-repeated characters) the state before that: transfer bandwidth $\mathcal{O}(1)$.
+
+Markov memorylessness plus local bandwidth mean the exponential tree need not be expanded. HMM-style forward–backward DP folds the sum onto a $T \times (2U + 1)$ grid. That is the watershed in Section 3: sequences admit soft elimination; high-dimensional sets do not.
+
+### Forward–backward and the gradient
+
+To unify stay-on-character and skip-blank transitions, CTC inserts blank at both ends of $\mathbf{y} = (y_1, y_2, \dots, y_U)$ and between adjacent characters, forming length $U' = 2U + 1$:
+
+$$
+\mathbf{y}' = (\varnothing,\, y_1,\, \varnothing,\, y_2,\, \varnothing,\, \dots,\, \varnothing,\, y_U,\, \varnothing)
+$$
+
+Legal search is then a $T \times U'$ grid. The **forward variable** $\alpha_t(s)$ is the sum of joint probabilities of legal prefixes $\boldsymbol{\pi}_{1:t}$ that emit $\pi_t = \mathbf{y}'_s$ and fold to the prefix corresponding to extended state $s$.
+
+By local transitions, $\alpha_t(s)$ comes from at most three neighbors at $t-1$, times $p(\mathbf{y}'_s \mid \mathbf{x})$. Start from $\alpha_1(1) = p(\varnothing \mid \mathbf{x})$ and $\alpha_1(2) = p(y_1 \mid \mathbf{x})$, recurse to $t = T$.
+
+At $T$, a legal path ends on the last true character ($s = 2U$) or the final blank ($s = 2U+1$). Marginal likelihood is their sum:
+
+$$
+p(\mathbf{y} \mid \mathbf{x}) = \alpha_T(2U) + \alpha_T(2U + 1)
+$$
+
+Symmetrically, the **backward variable** $\beta_t(s)$ is the accumulated probability of completing the remaining suffix from state $s$ at time $t$. Combined, the occupancy posterior at $(t, s)$ is
+
+$$
+\gamma_t(s) = P(\pi_t = \mathbf{y}'_s \mid \mathbf{y}, \mathbf{x}) = \frac{\alpha_t(s) \beta_t(s)}{p(\mathbf{y} \mid \mathbf{x})}
+$$
+
+The loss derivative wrt the unnormalized logit $z_t(k)$ for symbol $k \in \mathcal{V}'$ at time $t$ is
+
+$$
+\frac{\partial L_{\mathrm{CTC}}}{\partial z_t(k)} = p_t(k) - \sum_{s: \mathbf{y}'_s = k} \gamma_t(s)
+$$
+
+Algebraically isomorphic to Softmax CE $\frac{\partial L}{\partial z_k} = p_k - y_k$ from [Classification](./classification): **predicted probability minus target posterior mass**.
+
+The only difference is the source of the target:
+
+- In ordinary classification, $y_k$ is a static hard label.
+- In CTC, $\sum_{s: \mathbf{y}'_s = k} \gamma_t(s)$ is a dynamic soft label pooled from all legal paths on the forward–backward grid from the network's current global predictions.
+
+Forward–backward drops complexity from exponential to $\mathcal{O}(T \cdot U)$. With no explicit alignment labels, gradients drive the net to explore paths and sharpen alignment peaks. Branch equations, backward recursion, and the full chain rule are in the appendix.
+
+## Set prediction: DETR loss and bipartite matching
+
+:::info[At a Glance]
+**Hungarian matching loss**
+
+- **Definition:** $L_{\mathrm{set}} = \min_{\sigma \in \mathfrak{S}_N} \sum_{i=1}^N \ell_{\mathrm{match}}(y_i, \hat{y}_{\sigma(i)})$. The model emits $N$ predictions $\hat{y}_j$ in parallel; if there are fewer than $N$ objects, pad with empty class $\varnothing$. $\mathfrak{S}_N$ is the symmetric group of one-to-one pairings; $\ell_{\mathrm{match}}$ is pairwise matching cost. The loss is the minimum-total-cost pairing.
+- **Optimum:** under the optimal pairing, each ground-truth object has a dedicated box matching class and geometry; surplus predictions are suppressed to $\varnothing$. Because the best permutation is found dynamically, output order does not affect the loss (permutation invariance).
+- **Design:** DETR emits $100$ boxes while images usually have few objects; prediction $1$ is not label $1$. Imposing an order would break high-dimensional symmetry and chatter. Two steps: outside the graph, Hungarian matching solves $\hat{\sigma}$ in $\mathcal{O}(N^3)$ (nondifferentiable); then treat $\hat{\sigma}$ as a constant and backpropagate standard classification and box regression on matched pairs.
+- **Scope:** DETR-style end-to-end detection and instance segmentation; no hand-designed anchors or NMS. Cubic Hungarian cost limits $N$. Early in training, predictions are poor and pairings jump between iterations—the main dynamical reason original DETR converges slowly.
+:::
+
+CTC aligns along a strictly monotone 1-D time axis. In 2-D detection, objects are parallel in space, with no causal order.
+
+DETR (Carion et al., 2020) drops the anchor grid and recasts detection as **unordered set prediction**. The decoder emits a fixed-cardinality set $\hat{\mathbf{y}} = \{\hat{y}_i\}_{i=1}^N$; ground truth is $\mathbf{y} = \{y_i\}_{i=1}^M$ with $M \le N$, padded with empty class $\varnothing$ to size $N$.
+
+Any forced order (e.g. left-to-right by box center) breaks permutation symmetry and spends capacity on sorting, causing chatter. The objective must search correspondence over permutations.
+
+Let $\mathfrak{S}_N$ be the symmetric group on $N$ elements. Set-prediction loss is the **infimum** over bijections $\sigma \in \mathfrak{S}_N$:
+
+$$
+L_{\mathrm{set}}(\mathbf{y}, \hat{\mathbf{y}}) = \min_{\sigma \in \mathfrak{S}_N} \sum_{i=1}^N \ell_{\mathrm{match}}\big(y_i, \hat{y}_{\sigma(i)}\big)
+$$
+
+$\ell_{\mathrm{match}}(y_i, \hat{y}_{\sigma(i)})$ is the pairwise matching cost between ground truth $i$ and prediction $\sigma(i)$.
+
+Two questions: how is this discrete minimum solved in the $N!$-sized permutation space in finite time? How does gradient pass through nondifferentiable $\arg\min$ into the net?
+
+### External combinatorial optimization: optimal bipartite matching
+
+DETR turns the minimum into classical minimum-weight bipartite matching, solved **outside** the computation graph.
+
+Fix the current forward predictions $\hat{\mathbf{y}}$ and build an $N \times N$ cost matrix $\mathbf{C}$ with $C_{i, j} = \ell_{\mathrm{match}}(y_i, \hat{y}_j)$. Global minimum-cost permutation is minimum-weight perfect matching on a weighted complete bipartite graph.
+
+The **Hungarian algorithm** (or Kuhn–Munkres) solves, outside the graph, in $\mathcal{O}(N^3)$:
+
+$$
+\hat{\sigma} = \arg\min_{\sigma \in \mathfrak{S}_N} \sum_{i=1}^N C_{i, \sigma(i)}
+$$
+
+No enumeration of $N!$ permutations is required.
+
+### Loss and backprop after matching
+
+Nondifferentiable $\arg\min$ is handled by **strict decoupling of assignment and differentiation**.
+
+Matching runs entirely outside autodiff. Once $\hat{\sigma}$ is obtained, the graph treats it as a static index constant, cuts its backward path, and differentiates only the matched-pair training loss:
+
+$$
+L_{\mathrm{Hungarian}}(\mathbf{y}, \hat{\mathbf{y}}) = \sum_{i=1}^N \ell_{\mathrm{loss}}\big(y_i, \hat{y}_{\hat{\sigma}(i)}\big)
+$$
+
+Gradient flows only along those $N$ paired errors; unmatched pairings send none.
+
+Implementation detail: **matching cost $\ell_{\mathrm{match}}$ is not the same function as the loss $\ell_{\mathrm{loss}}$ that backpropagates.**
+
+- For matching, the linear weights of the bipartite graph usually use a linear classification term (e.g. $-p_{\hat{\sigma}(i)}(c_i)$) plus a dimensionless geometric distance. Log-curved CE at this stage would explode uncalibrated tiny probabilities early in training and let a few extreme pairs dominate matching.
+- After binding, restore log-curved CE plus geometric box surrogates from [Geometric Surrogates](./geometric-surrogates) (e.g. weighted $L_1$ and GIoU) so gradient scale and curvature are appropriate.
+
+Two-stage cost separation and bipartite convergence dynamics are developed in [Hungarian bipartite matching in label assignment](../../cv/object-detection/deconstruction/label-assignment); network hyperparameters are not repeated here.
+
+## Comparison: temporal marginalization vs optimal bipartite matching
+
+CTC and DETR eliminate latent structure on opposite sides of a watershed:
+
+| Dimension | CTC | Set matching (DETR Hungarian) |
+| :--- | :--- | :--- |
+| **Topology** | 1-D sequence with monotone time causality | Unordered high-dimensional set with permutation symmetry |
+| **Latent elimination** | **Soft marginalization:** sum over legal latent paths | **Hard selection:** infimum over permutations |
+| **Algebra** | $-\log \sum_{\pi} \prod_t p(\pi_t)$ | $\min_{\sigma} \sum_i \ell(y_i, \hat{y}_{\sigma(i)})$ |
+| **In the graph** | Latent sum is inside the graph; forward–backward carries gradient | Assignment is combinatorial outside the graph; the permutation blocks autodiff |
+| **Gradient flow** | **Multi-path:** all legal paths share gradient by occupancy $\gamma_t(s)$ | **Single pairing:** gradient only through selected pairs; others zero |
+
+The surface difference is sum versus min. Deeper: **why do sequences prefer soft elimination while sets must use hard elimination?**
+
+The $2 \times 2$ of output topology (sequence vs set) and elimination (soft sum vs hard extremum):
+
+1. **Soft $\times$ sequence (CTC).** 1-D time is monotone and Markov; exact marginalization is $\mathcal{O}(T \cdot U)$ on a grid. Cheap exact sums let early uncertainty share exploration across alignments and yield smooth gradients.
+2. **Hard $\times$ sequence (Viterbi / hard alignment).** Taking only the single highest-probability path is possible, but early training often locks onto a wrong alignment. Because polynomial soft marginalization is affordable, sequences prefer global soft elimination.
+3. **Hard $\times$ set (DETR Hungarian).** There are $N!$ bijections. The discrete min is a hard cut, but Hungarian matching finds the global optimum in $\mathcal{O}(N^3)$. The cost, as in DETR: early predictions are poor, discrete assignments jump, gradient direction is unstable—the main reason original DETR converges slowly.
+4. **Soft $\times$ set (sum over permutations).** Soft-marginalizing like CTC would sum joint probabilities of all $N!$ permutations. Let $\mathbf{M} \in \mathbb{R}^{N \times N}$ be a nonnegative pairwise likelihood matrix, $M_{i, j} = \exp(-\ell_{\mathrm{match}}(y_i, \hat{y}_j))$. The algebraic kernel is
+
+$$
+\operatorname{perm}(\mathbf{M}) = \sum_{\sigma \in \mathfrak{S}_N} \prod_{i=1}^N M_{i, \sigma(i)}
+$$
+
+That is the matrix **permanent**. It resembles the determinant, missing only the sign $(-1)^{\operatorname{sgn}(\sigma)}$. That sign gap is a complexity gulf:
+
+- The determinant's alternating signs allow Gaussian elimination in $\mathcal{O}(N^3)$.
+- The permanent is all-positive; row operations cannot cancel. Valiant (1979) proved computing the permanent is **$\#\mathrm{P}$-complete**, even for $0\text{-}1$ matrices. The fastest exact algorithms (e.g. Ryser) remain $\mathcal{O}(N \cdot 2^N)$.
+
+Unlike 1-D time's constant-bandwidth grid, an unordered set is a fully connected complete bipartite graph with no DP-friendly local cut or Markov barrier. Hard elimination for sets is not a modeling taste but a complexity constraint: exact analytic soft sums over $N!$ permutations are not polynomial. Softening set prediction requires abandoning exact marginalization and using entropy-regularized Sinkhorn from optimal transport on doubly stochastic matrices.
+
+Soft versus hard is jointly decided by causal topology and combinatorial complexity.
+
+## Summary and open issue: relations among samples
+
+The series so far expanded the design boundary of losses:
+
+- [Regression](./regression) and [Classification](./classification) set the loss as a **selector of conditional-distribution statistics**, trading means, quantiles, and calibrated probabilities at a point.
+- [Geometric Surrogates](./geometric-surrogates) left pointwise decisions and relaxed discrete set-overlap metrics to smooth surfaces.
+- [Reweighting](./reweighting) dropped equal status of samples and **dynamically reweighted** the effective distribution against extreme imbalance.
+- This note dropped pointwise input–output binding and eliminated unknown internal alignment via **latent marginalization** and a **permutation infimum**.
+
+Every loss so far still anchors supervision in **each sample's own independent label**. A speech clip's text, an image's detection set: the loss measures local fit between **this** input's prediction and **its** ground truth.
+
+In representation learning, retrieval, and self-supervised pretraining, supervision shifts: representation quality is not a sample-to-absolute-label map but **relative geometry among samples**. The objective is not "is this class correct?" but "is A closer to B than A is to C in feature space?"
+
+When absolute single-sample labels recede and inter-sample topology enters, the next note is [Relational](./relational): contrastive objectives and ranking surrogates.
+
+Theoretically, CTC's exact sum over discrete unobserved alignments also foreshadows later work: exact CTC marginalization relies on 1-D Markov structure. When the latent is high-dimensional continuous, or the posterior does not factor, the integral has no closed form. Building proxy objectives in such latent spaces is the topic of [Likelihood and Latent Variables](./likelihood-latent): the evidence lower bound (ELBO).
+
+## Appendix 5: forward–backward recursion and gradient
+
+### A Extended sequence and forward recursion
+
+To distinguish stretched pronunciation from natural repeats, extend length-$U$ $\mathbf{y} = (y_1, y_2, \dots, y_U)$ to length $U' = 2U + 1$:
+
+$$
+\mathbf{y}' = (\mathbf{y}'_1,\, \mathbf{y}'_2,\, \dots,\, \mathbf{y}'_{2U+1}) = (\varnothing,\, y_1,\, \varnothing,\, y_2,\, \varnothing,\, \dots,\, \varnothing,\, y_U,\, \varnothing)
+$$
+
+Odd positions are blank; even positions are true characters ($\mathbf{y}'_{2i} = y_i$).
+
+Forward variable $\alpha_t(s)$: joint sum of legal prefixes with $\pi_t = \mathbf{y}'_s$ that fold to the character prefix of extended state $s$:
+
+$$
+\alpha_t(s) = \sum_{\substack{\boldsymbol{\pi}_{1:t}: \\ \mathcal{B}(\boldsymbol{\pi}_{1:t}) = \mathcal{B}(\mathbf{y}'_{1:s}) \\ \pi_t = \mathbf{y}'_s}} \prod_{\tau=1}^t p(\pi_\tau \mid \mathbf{x})
+$$
+
+For $t \in \{2, \dots, T\}$:
+
+1. **Case 1: $s$ is blank ($\mathbf{y}'_s = \varnothing$) or $\mathbf{y}'_s = \mathbf{y}'_{s-2}$.** Cannot skip the previous state; only self-loop or advance by one:
+
+$$
+\alpha_t(s) = \Big( \alpha_{t-1}(s) + \alpha_{t-1}(s-1) \Big) \cdot p(\mathbf{y}'_s \mid \mathbf{x})
+$$
+
+2. **Case 2: $s$ is a nonempty character and $\mathbf{y}'_s \ne \mathbf{y}'_{s-2}$.** May also jump the blank between two different characters (from $s-2$):
+
+$$
+\alpha_t(s) = \Big( \alpha_{t-1}(s) + \alpha_{t-1}(s-1) + \alpha_{t-1}(s-2) \Big) \cdot p(\mathbf{y}'_s \mid \mathbf{x})
+$$
+
+Initialization at $t = 1$: only initial blank ($s = 1$) or first character ($s = 2$); others unreachable:
+
+$$
+\alpha_1(1) = p(\varnothing \mid \mathbf{x}), \quad \alpha_1(2) = p(y_1 \mid \mathbf{x}), \quad \alpha_1(s) = 0 \quad (\forall s > 2)
+$$
+
+At $t = T$, legal terminals are last true character ($s = 2U$) or last blank ($s = 2U + 1$):
+
+$$
+p(\mathbf{y} \mid \mathbf{x}) = \alpha_T(2U) + \alpha_T(2U + 1)
+$$
+
+### B Backward recursion and occupancy posterior
+
+Backward variable $\beta_t(s)$: from $\pi_t = \mathbf{y}'_s$, sum of legal suffixes from $t+1$ to $T$ that complete remaining characters:
+
+$$
+\beta_t(s) = \sum_{\substack{\boldsymbol{\pi}_{t+1:T}: \\ \mathcal{B}(\boldsymbol{\pi}_{t:T}) = \mathcal{B}(\mathbf{y}'_{s:U'}) \\ \pi_t = \mathbf{y}'_s}} \prod_{\tau=t+1}^T p(\pi_\tau \mid \mathbf{x})
+$$
+
+Terminal conditions at $T$:
+
+$$
+\beta_T(2U) = 1, \quad \beta_T(2U + 1) = 1, \quad \beta_T(s) = 0 \quad (\forall s < 2U)
+$$
+
+Recurse from $t = T-1$ to $t = 1$:
+
+1. **Case 1: $s$ is blank or $\mathbf{y}'_s = \mathbf{y}'_{s+2}$:**
+
+$$
+\beta_t(s) = \beta_{t+1}(s) \cdot p(\mathbf{y}'_s \mid \mathbf{x}) + \beta_{t+1}(s+1) \cdot p(\mathbf{y}'_{s+1} \mid \mathbf{x})
+$$
+
+2. **Case 2: nonempty character and $\mathbf{y}'_s \ne \mathbf{y}'_{s+2}$:**
+
+$$
+\beta_t(s) = \beta_{t+1}(s) \cdot p(\mathbf{y}'_s \mid \mathbf{x}) + \beta_{t+1}(s+1) \cdot p(\mathbf{y}'_{s+1} \mid \mathbf{x}) + \beta_{t+1}(s+2) \cdot p(\mathbf{y}'_{s+2} \mid \mathbf{x})
+$$
+
+Product of forward and backward at $t$ is the marginal of legal paths through extended state $s$:
+
+$$
+\alpha_t(s) \beta_t(s) = \sum_{\substack{\boldsymbol{\pi} \in \mathcal{B}^{-1}(\mathbf{y}) \\ \pi_t = \mathbf{y}'_s}} p(\boldsymbol{\pi} \mid \mathbf{x})
+$$
+
+Occupancy posterior:
+
+$$
+\gamma_t(s) = P(\pi_t = \mathbf{y}'_s \mid \mathbf{y}, \mathbf{x}) = \frac{\alpha_t(s)\beta_t(s)}{p(\mathbf{y} \mid \mathbf{x})}
+$$
+
+Every legal path at $t$ passes exactly one extended state, so $\sum_{s=1}^{U'} \gamma_t(s) = 1$.
+
+### C Closed-form analytic gradient
+
+At time $t$ the network emits logit vector $\mathbf{z}_t$. Emissions are Softmax:
+
+$$
+p_t(k) \equiv p(\pi_t = k \mid \mathbf{x}) = \frac{\exp(z_t(k))}{\sum_{k' \in \mathcal{V}'} \exp(z_t(k'))}
+$$
+
+$L_{\mathrm{CTC}} = -\log p(\mathbf{y} \mid \mathbf{x})$. Chain rule:
+
+$$
+\frac{\partial L_{\mathrm{CTC}}}{\partial z_t(k)} = -\frac{1}{p(\mathbf{y} \mid \mathbf{x})} \sum_{k' \in \mathcal{V}'} \frac{\partial p(\mathbf{y} \mid \mathbf{x})}{\partial p_t(k')} \cdot \frac{\partial p_t(k')}{\partial z_t(k)}
+$$
+
+Expanding likelihood in step-$t$ emissions, $p(\mathbf{y} \mid \mathbf{x}) = \sum_{s=1}^{U'} \frac{\alpha_t(s)\beta_t(s)}{p_t(\mathbf{y}'_s)} \cdot p_t(\mathbf{y}'_s)$, so
+
+$$
+\frac{\partial p(\mathbf{y} \mid \mathbf{x})}{\partial p_t(k')} = \sum_{s: \mathbf{y}'_s = k'} \frac{\alpha_t(s)\beta_t(s)}{p_t(k')}
+$$
+
+With $\gamma_t(s) = \frac{\alpha_t(s)\beta_t(s)}{p(\mathbf{y} \mid \mathbf{x})}$:
+
+$$
+-\frac{1}{p(\mathbf{y} \mid \mathbf{x})} \frac{\partial p(\mathbf{y} \mid \mathbf{x})}{\partial p_t(k')} = -\frac{1}{p_t(k')} \sum_{s: \mathbf{y}'_s = k'} \gamma_t(s)
+$$
+
+Softmax Jacobian:
+
+$$
+\frac{\partial p_t(k')}{\partial z_t(k)} = p_t(k') \big( \mathbb{I}(k' = k) - p_t(k) \big)
+$$
+
+Substitute:
+
+$$
+\begin{aligned}
+\frac{\partial L_{\mathrm{CTC}}}{\partial z_t(k)} &= \sum_{k' \in \mathcal{V}'} \left( -\frac{1}{p_t(k')} \sum_{s: \mathbf{y}'_s = k'} \gamma_t(s) \right) \cdot p_t(k') \big( \mathbb{I}(k' = k) - p_t(k) \big) \\
+&= -\sum_{k' \in \mathcal{V}'} \left( \sum_{s: \mathbf{y}'_s = k'} \gamma_t(s) \right) \big( \mathbb{I}(k' = k) - p_t(k) \big) \\
+&= -\sum_{s: \mathbf{y}'_s = k} \gamma_t(s) + p_t(k) \sum_{k' \in \mathcal{V}'} \sum_{s: \mathbf{y}'_s = k'} \gamma_t(s)
+\end{aligned}
+$$
+
+Occupancies sum to $1$, so the second term is $p_t(k)$:
+
+$$
+\frac{\partial L_{\mathrm{CTC}}}{\partial z_t(k)} = p_t(k) - \sum_{s: \mathbf{y}'_s = k} \gamma_t(s)
+$$
+
+### D Minimal walk-through: $T = 3$ mapping to $\mathbf{y} = (a, b)$
+
+- Input length $T = 3$.
+- Target two distinct characters $\mathbf{y} = (a, b)$, $U = 2$.
+
+Extended length $U' = 5$:
+
+$$
+\mathbf{y}' = (\mathbf{y}'_1, \mathbf{y}'_2, \mathbf{y}'_3, \mathbf{y}'_4, \mathbf{y}'_5) = (\varnothing,\, a,\, \varnothing,\, b,\, \varnothing)
+$$
+
+Legal paths must fold to `ab`. Reachable states on the $3 \times 5$ grid:
+
+- **$t = 1$:** only $s = 1$ ($\varnothing$) or $s = 2$ ($a$). $s \ge 3$ has probability zero.
+- **$t = 2$:**
+  - From $s = 1$: self-loop $s = 1$ ($\varnothing$) or $s = 2$ ($a$).
+  - From $s = 2$: self-loop $s = 2$ ($a$), to $s = 3$ ($\varnothing$), or, because $\mathbf{y}'_4 = b \ne \mathbf{y}'_2 = a$, jump to $s = 4$ ($b$).
+  - $s = 5$ still unreachable (`∅ -> a -> b -> ∅` cannot finish in two steps).
+- **$t = 3$:** legal terminals $s = 4$ (ends on $b$) or $s = 5$ (ends on $\varnothing$). Legal paths:
+  1. $(\varnothing, a, b)$: blank, then $a$, then $b$.
+  2. $(a, \varnothing, b)$: $a$, isolating blank, $b$.
+  3. $(a, a, b)$: $a$, continued $a$ (merged), $b$.
+  4. $(a, b, \varnothing)$: $a$, $b$, trailing blank.
+  5. $(a, b, b)$: $a$, $b$, continued $b$ (merged).
+
+$p(\mathbf{y} \mid \mathbf{x}) = \alpha_3(4) + \alpha_3(5)$ equals the joint of these five paths. Forward recursion filters illegal paths such as `(a, a, a)` or `(b, a, ∅)` without enumerating $|\mathcal{V}'|^3$.

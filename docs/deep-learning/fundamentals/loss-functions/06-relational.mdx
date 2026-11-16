@@ -1,0 +1,319 @@
+---
+sidebar_position: 7
+title: "Relational Objectives: Metric Learning, Contrastive Targets, and Ranking Surrogates"
+description: "Contrastive, Triplet, InfoNCE, and RankNet: relative geometry for open-set retrieval and listwise ranking."
+---
+
+# Relational Objectives: Metric Learning, Contrastive Targets, and Ranking Surrogates
+
+Beyond single-sample prediction and structured alignment, many systems face **open-set relational recognition and metric retrieval**: a sample (or pair) is mapped to a continuous embedding $f_\theta(x) \in \mathbb{R}^p$. Downstream evaluation depends on **relative distance, similarity, or rank order** in embedding space (Recall@K, NDCG), not on class probabilities from a fixed classification head.
+
+In the classification setting of article 2, the output is a linear head whose dimension equals a closed class count $K$. Each channel corresponds to a pre-registered label. In large-scale retrieval and recognition that structure fails.
+
+Face access control and product-image search illustrate the failure: after deployment, new identities and new SKUs arrive continuously. A classification head would need a new column for each identity, service would stop for retraining, and classes with one or two shots would not support a reliable posterior.
+
+Under this open-set constraint the design shifts: **stop predicting a predetermined class; train a low-dimensional embedding so that geometric distance measures identity consistency.**
+
+If captures of the same person under different lighting map to nearby coordinates, and different people map far apart, a new identity is handled by a forward pass and a nearest-neighbor query in a vector store. Enrollment stores a vector; the model is not retrained.
+
+The loss then targets **relative geometry among samples**, not absolute fit to a static label. The object of learning is topology among points in embedding space.
+
+## Pair construction: supervised labels and self-supervised augmentations
+
+Before distance losses, the supervision difference from classification must be stated: **the label is no longer a per-sample class index $y_i \in \{1, \dots, K\}$, but a pairwise indicator $Y_{i, j} \in \{0, 1\}$**.
+
+Early metric learning was tied to supervised identity tasks; modern contrastive learning is often described as unsupervised pretraining. The mathematics is isomorphic. The only difference is **where the prior that two samples share semantics comes from**:
+
+1. **Hard alignment from class or identity labels (supervised metric learning).** Pair labels $Y_{i, j}$ come from discrete class labels or entity IDs. In DrLIM (Dimensionality Reduction by Learning an Invariant Mapping; LeCun et al., 2006) and later deep face recognition, $Y_{i, j} = 1$ if $x_i$ and $x_j$ share identity (positive pair) and $Y_{i, j} = 0$ otherwise (negative pair). The map is trained to preserve identity topology under dimensionality reduction.
+2. **Soft alignment from transforms and co-occurrence (self-supervised contrastive learning).** Without labels, positives are built from generation-process priors. Two random augmentations of one image (crop, color jitter) share semantics and form a positive pair $(x_i, x_i^+)$; other images in the batch are negatives. In speech or video, temporally adjacent clips are positives; distant clips are negatives.
+
+Once supervision is a pairwise indicator $Y_{i, j}$, per-sample classification cross-entropy is closed. The loss must take pairwise distances or similarities as arguments.
+
+## Metric retrieval: pairwise, triplet, and sampling
+
+:::info[At a Glance]
+- **Definition.** The network maps each sample to an embedding; $d$ is Euclidean distance. Pairwise loss is $Y d^2 + (1 - Y)\max(0, m - d)^2$, with $Y = 1$ for the same identity. Triplet loss is $\max(0, d(a, p) - d(a, n) + m)$, where $a$ is the anchor, $p$ shares identity, $n$ does not, and $m > 0$ is a margin.
+- **Optimum.** Pairwise forces same-identity distance to $0$ and different-identity distance at least $m$. Triplet only requires the relative order $d(a, n) \ge d(a, p) + m$. Intra-class samples need not collapse to a point; natural geometric variation can remain.
+- **Design.** A classification head must grow with new identities. Metric embeddings generalize in the open set: enrollment stores a vector. Triplet replaces pairwise to avoid crushing a high-dimensional nonlinear manifold onto a point.
+- **Sampling is part of the loss.** Both losses have strictly zero gradient once the margin is met (safe region). Uniform random sampling fills the graph with safe triples and stalls training; mining the globally hardest negatives is destroyed by label noise. Semi-hard mining therefore defines the effective computational graph.
+:::
+
+After pairwise supervision, the losses that pull and push embeddings evolved from absolute distance constraints to relative-margin constraints.
+
+### Pairwise contrastive loss
+
+The elementary geometric loss is the pairwise contrastive loss of DrLIM. Embeddings $z_i = f_\theta(x_i)$, $z_j = f_\theta(x_j)$ have Euclidean distance $d(z_i, z_j) = \|z_i - z_j\|_2$.
+
+Positive and negative pairs are treated separately:
+
+$$
+L_{\mathrm{pair}}(z_i, z_j) = Y_{i, j} \cdot d^2(z_i, z_j) + (1 - Y_{i, j}) \cdot \max\big(0,\, m - d(z_i, z_j)\big)^2
+$$
+
+The constant $m > 0$ is a **margin**. Geometry:
+
+- When $Y_{i, j} = 1$ (positive pair), the loss reduces to $d^2$; gradients **pull** the embeddings together.
+- When $Y_{i, j} = 0$ (negative pair), a quadratic penalty appears only if distance is below $m$; gradients **push** along the connecting line. Once distance reaches $m$, the loss is identically zero.
+
+### Triplet loss
+
+Pairwise optimization of positives and negatives is decoupled: every positive pair is forced toward distance zero. On a high-dimensional image manifold, the same identity under viewpoint, lighting, and expression has legitimate variation. Collapsing all captures of one person to a point is an over-constraint and can destroy smoothness of the representation.
+
+FaceNet (Schroff et al., 2015) popularized **triplet loss** for large-scale face recognition (the idea traces to LMNN, Weinberger & Saul). The unit is a **triplet**: an anchor $a$, a positive $p$ of the same identity, and a negative $n$ of a different identity.
+
+$$
+L_{\mathrm{triplet}}(a, p, n) = \max\big(0,\, d(z_a, z_p) - d(z_a, z_n) + m\big)
+$$
+
+```text
+       (Pull)                      (Push)
+       Anchor (a) <-----------> Positive (p)
+           │
+           │
+           ▼ (at least margin m)
+      Negative (n)
+```
+
+The geometric content is: **the positive need not collapse onto the anchor; it only needs to be closer than the negative by at least $m$.** Whenever $d(z_a, z_n) - d(z_a, z_p) \ge m$, the loss is zero. Intra-class variance can remain; the network only has to enlarge the gap between inter-class and intra-class distances.
+
+### Negative mining and sampling
+
+In triplet training, sampling is **part of the effective definition of the loss**, not a peripheral trick. That follows from the dynamics of $\max(0, \cdot)$.
+
+On $N$ samples, the number of triples is $\mathcal{O}(N^3)$. Most random triples are **easy negatives**: the negative is already farther than the positive plus $m$. Then $d(a, p) - d(a, n) + m \le 0$, the loss is zero, and backpropagation supplies no update. Uniform sampling wastes compute on zero-gradient triples and stalls training.
+
+The opposite extreme—globally **hard negatives** with $d(a, n) \ll d(a, p)$—hits the trap of article 4, section 4.7: datasets contain mislabels, occlusion, and extreme distortion. The optimizer spends large steps separating noise that is actually the same entity, tearing the manifold.
+
+FaceNet therefore uses **semi-hard negative mining** inside the mini-batch:
+
+$$
+d(z_a, z_p) < d(z_a, z_n) < d(z_a, z_p) + m
+$$
+
+These samples still violate the margin, so they supply a stable nonzero gradient, yet they remain farther than the positive, so they are not irreconcilable outliers. Filtering which pairs enter the graph is a dynamic definition of the loss.
+
+A remaining bottleneck: each update pits one anchor against one isolated negative. With tens of thousands of candidates, the triplet must iterate. Breaking single-negative push–pull so that a batch can oppose thousands of negatives at once leads to InfoNCE.
+
+## Multi-sample contrast: InfoNCE
+
+:::info[At a Glance]
+- **Definition.** $L_{\mathrm{InfoNCE}} = -\log \frac{\exp(s(q, k_+) / \tau)}{\sum_{j=1}^K \exp(s(q, k_j) / \tau)}$. Query $q$ scores $K$ candidates with cosine (dot-product) similarity $s$. Exactly one key $k_+$ is paired with $q$; the other $K - 1$ are negatives. $\tau > 0$ is temperature. The form is identical to $K$-way softmax cross-entropy.
+- **Why the classification head does not break.** InfoNCE reuses softmax, but the “class weights” are not a static trainable matrix; they are the live embeddings of candidates in the current mini-batch. The construction remains fully open-set; class count is not frozen.
+- **Temperature $\tau$ (allocation).** The derivative of the loss w.r.t. similarity is $\frac{1}{\tau}(p_i - y_i)$. Smaller $\tau$ sharpens softmax and concentrates repulsive gradient on a few high-similarity hard negatives; larger $\tau$ flattens the push.
+- **Negative count $K$ (information-theoretic cap).** CPC proves that minimizing InfoNCE maximizes a variational lower bound on mutual information: $I(X; Y) \ge \log K - L_{\mathrm{InfoNCE}}$. However small the loss, the estimate cannot exceed $\log K$. That is why SimCLR uses huge batches and MoCo maintains a queue.
+:::
+
+In self-supervised representation learning and unsupervised multimodal pretraining (SimCLR, MoCo, CLIP), **InfoNCE** from Contrastive Predictive Coding (CPC; van den Oord et al., 2018) is the central objective.
+
+The insight is to drop the single-negative limit of triplets and **recast identifying the unique positive among many distractors as softmax classification over candidates**.
+
+Let query $q$ be an encoder embedding. The candidate pool has $K$ keys, exactly one matching $k_+$, and $K-1$ unmatched keys $\{k_1, \dots, k_{K-1}\}$. For $L_2$-normalized vectors, $s(q, k) = q^\top k$.
+
+InfoNCE reuses the multiclass cross-entropy of article 2, section 2.2:
+
+$$
+L_{\mathrm{InfoNCE}} = -\log \frac{\exp\big(s(q, k_+) / \tau\big)}{\sum_{j=1}^K \exp\big(s(q, k_j) / \tau\big)}
+$$
+
+The denominator sums over the whole candidate set (one positive and all $K-1$ negatives).
+
+A natural question: **the introduction argued that a static classification head fails on massive or changing class sets; why return to softmax cross-entropy?**
+
+The difference is the **nature of the classifier weights**:
+
+- In ordinary classification, softmax acts on $Wx$ with a trainable $W \in \mathbb{R}^{C \times d}$. Each class is a fixed parameter vector; $C$ is locked into the graph.
+- In InfoNCE, the role of class weights is played by **embeddings $k_j$ extracted on the fly from other candidates in the mini-batch**. There is no static matrix that must grow with class count. The “class” is a transient index in the local pool (“which sample shares origin with this query”). After the batch backward pass, that temporary classifier is discarded.
+
+InfoNCE therefore keeps the smooth convex convenience of cross-entropy while remaining a metric embedding model with open-set generalization.
+
+Two orthogonal axes: **microscopic allocation of negative gradient (temperature $\tau$)** and **macroscopic capacity of mutual information (negative count $K$)**.
+
+### Temperature $\tau$
+
+The scalar $\tau > 0$ is the forward reference left in article 2, section 2.3 on knowledge distillation. In InfoNCE it controls how gradient is shared among negatives.
+
+For unnormalized scores $s_i = s(q, k_i)$:
+
+$$
+\frac{\partial L_{\mathrm{InfoNCE}}}{\partial s_i} = \frac{1}{\tau} (p_i - y_i)
+$$
+
+where $p_i = \frac{\exp(s_i / \tau)}{\sum_j \exp(s_j / \tau)}$ is the softmax probability of candidate $i$, $y_i = 1$ at the positive and $0$ at negatives.
+
+The repulsive gradient on negative $k_j$ is strictly proportional to $p_j$:
+
+- Lowering $\tau$ (e.g. $\tau = 0.07$) makes the exponential amplify small score gaps.
+- The **hardest negatives**—highest cosine similarity to the query—receive exponentially larger $p_j$ and almost all of the repulsive gradient.
+- Backpropagation then pushes features toward uniformity on the hypersphere.
+- If $\tau$ is too large, softmax approaches uniform, every negative receives a weak equal push, and fine semantic boundaries are lost.
+
+Temperature answers how to tilt a finite push toward hard samples **inside a given pool**. Quality still depends on how large that pool is.
+
+### Negative count and the mutual-information bound
+
+Contrastive methods enlarge $K$ with huge batches (SimCLR at 4096 or more) or a momentum queue (MoCo at 65536). The justification is information-theoretic.
+
+CPC proves that **minimizing InfoNCE is equivalent to maximizing a variational lower bound on mutual information $I(X; Y)$ between input $X$ and context $Y$**.
+
+When the score $f(x, y) = s(x, y)/\tau$ fits the log density ratio $\log \frac{p(y \mid x)}{p(y)}$, the expected contribution of $K - 1$ independent negatives under the marginal equals the constant $K - 1$. Jensen’s inequality (full algebra in Appendix 6.A) yields:
+
+$$
+I(X; Y) \ge \log K - L_{\mathrm{InfoNCE}}
+$$
+
+Consequences:
+
+- Even if $L_{\mathrm{InfoNCE}} \to 0$, the variational MI estimate cannot exceed $\log K$.
+- With $K = 4$, $\log 4 \approx 1.386$; the extractable mutual information is tightly capped.
+- With $K = 65{,}536$, $\log K \approx 11.09$; the ceiling opens enough capacity for deep semantic structure in high-dimensional data.
+
+## Ranking surrogates: RankNet, LambdaRank, and non-differentiable metrics
+
+:::info[At a Glance]
+- **Definition.** The model scores each document $s_i$. RankNet models pairwise order as $P(U_i \succ U_j) = \sigma(s_i - s_j)$ and optimizes binary cross-entropy $L_{ij} = \log(1 + \exp(-(s_i - s_j)))$. LambdaRank skips an explicit scalar loss and multiplies the RankNet derivative by the metric change from a swap: $\lambda_{ij} = \frac{\partial L_{ij}}{\partial s_i} |\Delta \mathrm{NDCG}_{ij}|$.
+- **Optimum.** RankNet requires score gaps to match true pairwise order. LambdaRank has no explicit objective; its virtual gradient updates parameters in the direction of larger NDCG.
+- **Design.** Ranking metrics (NDCG) depend on discrete ranks; argsort is piecewise constant with gradient zero almost everywhere. RankNet supplies a logistic surrogate but penalizes inversions equally at every list position. NDCG discounts top ranks far more (swapping ranks 1–2 vs 100–101 differs by orders of magnitude). LambdaRank restores position sensitivity via $|\Delta \mathrm{NDCG}_{ij}|$.
+- **Two surrogate styles.** Article 3’s geometric surrogates relax the objective algebraically (soft Dice). LambdaRank injects metric dynamics into the negative-gradient vector field. Different means, same fight against non-differentiable discrete metrics.
+:::
+
+In sections 6.2 and 6.3, relations are **binary and local**: two images share identity or they do not; unmatched negatives in the InfoNCE denominator are formally equal.
+
+Information retrieval and search need more: given a query, the system must emit a **globally ordered list** by relevance. Supervision then has two new structures:
+
+1. **Binary similarity becomes a partial order.** Relations are transitive preferences (A is more relevant than B, B more than C).
+2. **Error cost depends on position.** Swapping ranks 1 and 2 collapses click-through; swapping 100 and 101 barely changes utility.
+
+NDCG and average precision encode this. In NDCG, the gain at rank $r$ is divided by $\log_2(1 + r)$.
+
+Optimizing the true metric hits the same barrier as the geometric surrogates of article 3: **metrics require argsort from continuous scores to discrete ranks; that operator is piecewise constant with gradient zero everywhere.** NDCG cannot be differentiated through network parameters.
+
+Learning to rank (LTR) developed two successive surrogate paths.
+
+### RankNet: ranking as pairwise binary classification
+
+The first move is to factor discrete list ranks into **smooth pairwise order probabilities**. That is RankNet (Burges et al., 2005).
+
+Each document $U_i$ receives a continuous relevance score $s_i = f_\theta(x_i)$. The posterior that $U_i$ should rank above $U_j$ is a sigmoid of the score gap:
+
+$$
+P(U_i \succ U_j) = \sigma(s_i - s_j) = \frac{1}{1 + \exp\big(-(s_i - s_j)\big)}
+$$
+
+Binary cross-entropy from article 2, section 2.2 then defines the pairwise loss. If ground truth ranks $U_i$ above $U_j$ (true order probability 1):
+
+$$
+L_{ij} = -\log P(U_i \succ U_j) = \log\big(1 + \exp(-(s_i - s_j))\big)
+$$
+
+The derivative w.r.t. $s_i$:
+
+$$
+\frac{\partial L_{ij}}{\partial s_i} = -\sigma(s_j - s_i) = \frac{-1}{1 + \exp(s_i - s_j)}
+$$
+
+When the model is wrong ($s_i < s_j$), the gradient approaches $-1$ and strongly raises $s_i$. When the error is corrected ($s_i \gg s_j$), the gradient decays to zero.
+
+RankNet is **position-blind**. Gradient magnitude depends only on $s_i - s_j$. Ranks 1–2 and ranks 100–101 with the same score gap receive the same push, which mismatches metrics that weight the top of the list.
+
+### LambdaRank: gradient correction for non-differentiable metrics
+
+LambdaRank (Burges et al.) addresses position insensitivity more aggressively.
+
+The usual path is to write a scalar $L(\theta)$ and autodiff $\nabla_\theta L$. When the metric is non-differentiable, LambdaRank **skips an explicit objective and rebuilds update dynamics in the gradient field**.
+
+RankNet’s defect is missing position weights, so multiply the pairwise RankNet gradient by **the absolute change in NDCG if documents $i$ and $j$ swap ranks**:
+
+$$
+\lambda_{ij} \triangleq \frac{\partial L_{ij}}{\partial s_i} \cdot \big| \Delta \mathrm{NDCG}_{ij} \big| = -\frac{|\Delta \mathrm{NDCG}_{ij}|}{1 + \exp(s_i - s_j)}
+$$
+
+The total push on document $i$ is the vector sum over pairs: $\lambda_i = \sum_{j \in \{j: U_i \succ U_j\}} \lambda_{ij} - \sum_{k \in \{k: U_k \succ U_i\}} \lambda_{ki}$.
+
+- Ranks 1 and 2: a swap crashes NDCG, $|\Delta \mathrm{NDCG}_{ij}|$ is large, the update is strong.
+- Ranks 100 and 101: NDCG barely moves, $|\Delta \mathrm{NDCG}_{ij}|$ is near zero, little step budget is spent.
+- NDCG need not be differentiable. Under the current deterministic ranking, a discrete permutation difference is computed once and multiplied into the gradient as an exogenous weight.
+
+Two forms of surrogate:
+
+- **Algebraic relaxation of the objective** (soft Dice and IoU in article 3): rewrite discrete set operations as continuous algebra and keep a scalar loss.
+- **Reshaping of gradient dynamics** (LambdaRank here): drop the preimage objective and encode metric change as a bias in the negative-gradient field. LambdaMART fits this gradient with weak learners.
+
+## Summary and leftover: limits of distribution generation
+
+Pairwise contrast, triplets, InfoNCE, and ranking surrogates differ in form. All replace “what is this sample” with “which of these two is closer” or “who should rank first.” The open-set promise of the introduction is fulfilled here: once the embedding encodes only relative geometry, a new identity is one more vector in the store; the classification head does not grow, and the model need not know how many classes exist.
+
+The cost is that **these losses train a discriminator, not a generator.** The model judges proximity and relevance; it never models the generative law of the high-dimensional input.
+
+Metric and contrastive learning can cluster images of one entity, but they cannot synthesize a physically unseen face: there is no explicit density $P_{\mathrm{data}}(X)$ and no distribution to sample.
+
+When the object of optimization rises from relative geometry to the continuous high-dimensional data distribution itself—when the model must sample new content from the probability manifold—maximum likelihood, variational autoencoders, and the evidence lower bound enter as explicit generative objectives.
+
+That is [Likelihood and Latent Variables: Explicit Densities and the ELBO](./likelihood-latent).
+
+---
+
+## Appendix 6.A: InfoNCE as a variational MI lower bound
+
+This appendix completes the CPC (van den Oord et al., 2018) derivation that InfoNCE is a variational lower bound on mutual information, as used in section 6.3.2.
+
+The contrastive pool has one true pair $y_1$ and $K - 1$ negatives $y_2, \dots, y_K$. The positive is drawn from the joint $(x, y_1) \sim p(x, y)$; negatives are independent draws $y_k \sim p(y)$.
+
+Let $d \in \{1, \dots, K\}$ index the positive inside $Y = \{y_1, \dots, y_K\}$. Conditioned on exactly one positive in the set, the posterior that it sits at position 1 is:
+
+$$
+\begin{aligned}
+p(d = 1 \mid x, Y) &= \frac{p(x, y_1) \prod_{k=2}^K p(y_k)}{\sum_{j=1}^K p(x, y_j) \prod_{k \ne j} p(y_k)} \\
+&= \frac{\frac{p(x, y_1)}{p(x)p(y_1)}}{\sum_{j=1}^K \frac{p(x, y_j)}{p(x)p(y_j)}} \\
+&= \frac{\frac{p(y_1 \mid x)}{p(y_1)}}{\sum_{j=1}^K \frac{p(y_j \mid x)}{p(y_j)}}
+\end{aligned}
+$$
+
+The denominator sums over all $K$ candidates. Compare the InfoNCE softmax $\frac{\exp(f(x, y_1))}{\sum_{j=1}^K \exp(f(x, y_j))}$. Cross-entropy is minimized when predicted probabilities match the true posterior, so the expected loss is globally minimal iff the score fits the log density ratio:
+
+$$
+f^\star(x, y) = \log \frac{p(y \mid x)}{p(y)} + c(x)
+$$
+
+where $c(x)$ depends only on $x$ and cancels in softmax. Substituting the optimal score:
+
+$$
+L_{\mathrm{InfoNCE}}^\star = -\mathbb{E}_{X, Y}\left[ \log \frac{\frac{p(y_1 \mid x)}{p(y_1)}}{\frac{p(y_1 \mid x)}{p(y_1)} + \sum_{k=2}^K \frac{p(y_k \mid x)}{p(y_k)}} \right] = \mathbb{E}_{X, Y}\left[ \log \left( 1 + \frac{p(y_1)}{p(y_1 \mid x)} \sum_{k=2}^K \frac{p(y_k \mid x)}{p(y_k)} \right) \right]
+$$
+
+Fix the positive pair $(x, y_1)$ and take the inner expectation over negatives $y_{2:K}$. Each $y_k \sim p(y)$ is independent of $x$:
+
+$$
+\mathbb{E}_{y_k \sim p(y)}\left[ \frac{p(y_k \mid x)}{p(y_k)} \right] = \int p(y) \frac{p(y \mid x)}{p(y)} \, \mathrm{d}y = \int p(y \mid x) \, \mathrm{d}y = 1
+$$
+
+so the expected sum of $K - 1$ independent negatives is exactly $K - 1$:
+
+$$
+\mathbb{E}_{y_{2:K}}\left[ \sum_{k=2}^K \frac{p(y_k \mid x)}{p(y_k)} \right] = K - 1
+$$
+
+Log is strictly concave. Jensen ($\mathbb{E}[\log Z] \le \log \mathbb{E}[Z]$) moves the expectation inside:
+
+$$
+\begin{aligned}
+\mathbb{E}_{y_{2:K}}[L_{\mathrm{InfoNCE}}^\star] &\le \log \left( 1 + \frac{p(y_1)}{p(y_1 \mid x)} \mathbb{E}_{y_{2:K}}\left[ \sum_{k=2}^K \frac{p(y_k \mid x)}{p(y_k)} \right] \right) \\
+&= \log \left( 1 + \frac{p(y_1)}{p(y_1 \mid x)} (K - 1) \right)
+\end{aligned}
+$$
+
+Take the full expectation of this upper bound over $(x, y_1) \sim p(x, y)$. For large $K$, approximate $1 + \frac{p(y_1)}{p(y_1 \mid x)}(K - 1) \approx \frac{p(y_1)}{p(y_1 \mid x)} K$:
+
+$$
+\begin{aligned}
+\mathbb{E}_{(x, y_1)}\left[ \log \left( \frac{p(y_1)}{p(y_1 \mid x)} K \right) \right] &= \log K - \mathbb{E}_{(x, y_1) \sim p(x, y)}\left[ \log \frac{p(y_1 \mid x)}{p(y_1)} \right] \\
+&= \log K - I(X; Y)
+\end{aligned}
+$$
+
+Rearrangement yields the variational bound:
+
+$$
+I(X; Y) \ge \log K - L_{\mathrm{InfoNCE}}
+$$
+
+This is the information-theoretic constraint of negative capacity $K$ on mutual-information estimation.

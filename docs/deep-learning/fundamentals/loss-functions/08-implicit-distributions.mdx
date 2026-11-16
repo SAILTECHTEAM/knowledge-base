@@ -1,0 +1,396 @@
+---
+sidebar_position: 9
+title: "Comparing Distributions without Explicit Likelihoods"
+description: "WGAN, score matching, and flow matching: comparing distributions when the likelihood cannot be written."
+---
+
+# Comparing Distributions without Explicit Likelihoods
+
+In [likelihood and latent variables](./likelihood-latent), whether the negative log-likelihood is optimized directly or the evidence lower bound (ELBO) of a variational autoencoder is derived, the derivation always rests on one premise: **the analytic expression of the conditional emission density $p_\theta(x \mid z)$ can be written explicitly**.
+
+This article addresses **implicit distribution generative modeling**: the input is a latent variable drawn from a simple prior (for example a Gaussian $z \sim \mathcal{N}(0, I)$), and the model is a deterministic generator $x = G_\theta(z)$. In visual synthesis that targets high resolution and complex texture, the premise of article 7 collapses:
+
+- If the network is forced to output the mean and variance of a Gaussian, Euclidean reconstruction, faced with multimodal high-frequency texture, tends to take a weighted average over all plausible pixel configurations, so generated images are typically unsharp and heavily blurred.
+- If a deep nonlinear network is used directly as the generating map $x = G_\theta(z)$, the induced distribution $p_\theta(x)$ is an **implicit distribution**: samples can be drawn in parallel at high speed, but neither an explicit analytic density nor a high-dimensional partition function or variational evidence lower bound can be evaluated in closed form.
+
+When an explicit likelihood is unavailable, no classical loss built on $\log p_\theta(x)$ remains applicable. The loss must then answer a more abstract question: **how can geometric discrepancy be defined and computed between two high-dimensional distributions $p_{\mathrm{data}}$ and $p_\theta$ from which samples can be drawn but whose densities cannot be written?**
+
+Two macroscopic routes attack implicit distribution comparison; they structure this article:
+
+1. **The adversarial-critic route** (sections 1–2): the two distributions themselves are still compared, but analytic integration is abandoned and a learnable critic is introduced as a variational surrogate. Starting from JS-divergence saturation in the standard GAN, the **Wasserstein distance (WGAN)** from optimal transport and its Lipschitz constraint are derived.
+2. **The score-matching route** (section 3): comparison of the distributions themselves is abandoned in favor of comparing the spatial vector field of log-density gradients (the score). Spatial differentiation eliminates the unknown partition function; integration by parts then eliminates the unknown data score; **denoising score matching (DSM)** reduces high-order Jacobian computation to a single-step Gaussian regression; Langevin dynamics closes the loop from vector field to sampling.
+3. **Comparison and evaluation limits** (sections 4–5): the two routes are compared on optimization mechanics and cost, and the engineering fact that **loss value and generation quality decouple** under likelihood-free training is made explicit.
+
+## Implicit comparison: adversarial critics and GANs
+
+In generative adversarial networks (GANs; Goodfellow et al., 2014), estimation of the true likelihood is abandoned. A new comparison principle is installed: **a learnable auxiliary critic (discriminator $D_\phi$) captures statistical contrast between real and generated samples in data space; the generator $G_\theta$ updates so as to weaken that contrast.**
+
+In this two-player game the critic's role must be stated clearly: **the scalar it outputs is not a class-accuracy score for some business classification task. Mathematically it is only a dynamic differentiable surrogate of a discrepancy between two high-dimensional continuous distributions.**
+
+The surrogate has a generic variational form. Many statistical divergences and geometric distances between high-dimensional distributions can be written as a supremum of an expected difference over a function class $\mathcal{F}$:
+
+$$
+\mathcal{D}(P_r, P_g) = \sup_{f \in \mathcal{F}} \Big( \mathbb{E}_{x \sim P_r}[T_1(f(x))] - \mathbb{E}_{x \sim P_g}[T_2(f(x))] \Big)
+$$
+
+When a deep network $f_\phi$ parameterizes the test function $f$, taking the supremum becomes gradient ascent on critic parameters $\phi$; the generator $G_\theta$ then updates by minimizing that surrogate discrepancy. Different constraints on $\mathcal{F}$ induce different metric geometries:
+
+- If outputs are restricted to $(0, 1)$ and a binary cross-entropy objective is used, the theoretically optimal critic is tied to the **Jensen–Shannon (JS) divergence** between the real and generated distributions.
+- If the function is required to be 1-Lipschitz and a linear score difference is used, the critic's maximization is strictly dual to the **Wasserstein-1 distance**.
+
+In the early standard GAN the discriminator is assigned binary cross-entropy classification:
+
+$$
+\min_G \max_D V(D, G) = \mathbb{E}_{x \sim P_r}[\log D(x)] + \mathbb{E}_{z \sim p(z)}[\log (1 - D(G(z)))]
+$$
+
+This classification-probability objective is extremely fragile in practice and suffers gradient collapse. The geometric cause of that failure is why high-dimensional distribution comparison must abandon classification divergences in favor of a genuine geometric metric.
+
+## WGAN: a metric based on Wasserstein distance
+
+:::info[At a Glance]
+**Wasserstein dual loss (WGAN critic objective)**
+
+- **Definition**: $L_{\mathrm{Critic}} = -\big(\mathbb{E}_{x \sim P_r}[f_\phi(x)] - \mathbb{E}_{z \sim p(z)}[f_\phi(G_\theta(z))]\big)$. The critic $f_\phi$ assigns a real score to each image, aiming to enlarge the gap between mean scores of real images (from $P_r$) and generated images (from $G_\theta$). The generator objective $-\mathbb{E}_z[f_\phi(G_\theta(z))]$ raises the scores of its own samples. The two networks are optimized in alternation.
+- **Optimum**: $f_\phi$ must be 1-Lipschitz: if the input moves by distance $d$, the score changes by at most $d$. Under that constraint the maximum score gap equals the $W_1$ (earth-mover) distance: the least geometric work needed to transport the generated distribution onto the real one. When the critic is trained sufficiently, the generator is shrinking this genuine geometric metric.
+- **Why this design**: real and generated images both concentrate on low-dimensional submanifolds in high-dimensional space and almost never overlap. A standard GAN discriminator can separate them with 100% confidence, so JS divergence saturates at the constant $\log 2$ and generator gradients vanish. Earth-mover distance remains smoothly proportional to Euclidean separation even when the two masses do not overlap, so it continues to supply a smooth displacement gradient.
+- **Scope and limits**: implicit generators whose analytic density cannot be written. The Lipschitz constraint can only be approximated: early work used crude weight clipping, later gradient penalty on an interpolation manifold (WGAN-GP) or spectral normalization. If the constraint fails, the critic can send the score gap to infinity by monotonically scaling weights. Critic outputs are relative geometric heights, not probabilities. Alternating minimax training remains sensitive to hyperparameters and update-ratio balance.
+:::
+
+In early GAN training a paradoxical dynamic is often observed: shortly after training starts, discriminator classification loss collapses near zero while generator image quality stalls and gradient magnitudes vanish.
+
+The phenomenon is often described as “the discriminator learns too fast.” Geometric measure analysis by Arjovsky and Bottou (2017) in *Towards Principled Methods for Training GANs* shows that the root cause is **essentially disjoint supports of the two distributions in high dimension**.
+
+In a continuous high-dimensional perceptual space (for example image space $\mathbb{R}^{D}$ with $D \sim 10^5$), natural images are not spread uniformly through the ambient volume; they concentrate on compact submanifolds of dimension far below $D$. When two such submanifolds are embedded in the same extremely high-dimensional continuum, their overlap measure in the ambient space is essentially zero: the effective supports are **mutually orthogonal and fully separated** (disjoint supports).
+
+When supports do not overlap, a classification objective degenerates both mathematically and numerically:
+
+- **Mathematics: JS divergence saturates**. Whenever overlap measure is zero, JS divergence equals the constant $\log 2$ everywhere, whether the distributions are adjacent or far apart. The spatial derivative of a constant is identically zero, so the generator receives no signal of approach or recession.
+- **Numerics: classification cross-entropy gradients vanish**. Because the supports are separated, the discriminator as a classifier can draw a separating hyperplane with near-100% confidence. Samples on either side of the interface, after a sigmoid, rapidly enter the saturated extremes (real samples toward 1.0, generated samples toward 0.0). The sigmoid derivative $\sigma'(z) = \sigma(z)(1 - \sigma(z))$ collapses in those regions, so the chain of updates back to the generator is blocked.
+
+This double failure under disjoint supports forces a shift from classification divergences to a geometric metric with weak-convergence continuity: **Wasserstein distance**.
+
+### Derivation of the Kantorovich–Rubinstein dual
+
+To keep a distance that still supplies a smooth displacement signal when the two distributions do not overlap at all, Arjovsky et al. (2017) proposed WGAN from optimal transport.
+
+Wasserstein-1 distance (earth-mover's distance) measures the least work needed to transport and reshape one probability mass into another (the infimum of transported mass times Euclidean displacement):
+
+$$
+W_1(P_r, P_g) = \inf_{\gamma \in \Pi(P_r, P_g)} \mathbb{E}_{(x, y) \sim \gamma}\big[ \|x - y\| \big]
+$$
+
+Here $\Pi(P_r, P_g)$ is the set of all couplings (joint transport plans) with marginals $P_r$ and $P_g$. Even if the distributions are disjoint in sample space, $W_1$ remains proportional to their Euclidean separation and never saturates at a constant.
+
+The infimum, however, ranges over all legal couplings $\gamma$ and cannot be solved directly in a continuous high-dimensional network. The **Kantorovich–Rubinstein duality theorem** rewrites the distance as a variational dual:
+
+$$
+W_1(P_r, P_g) = \sup_{\|f\|_L \le 1} \Big( \mathbb{E}_{x \sim P_r}\big[ f(x) \big] - \mathbb{E}_{x \sim P_g}\big[ f(x) \big] \Big)
+$$
+
+This dual supplies a differentiable interface. The continuous real-valued function $f(x)$ is parameterized as a deep critic $f_\phi$ without a sigmoid. Its objective is
+
+$$
+L_{\mathrm{Critic}}(\phi) = -\Big( \mathbb{E}_{x \sim P_r}\big[ f_\phi(x) \big] - \mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big] \Big)
+$$
+
+The generator objective reduces to maximizing the critic score of generated samples:
+
+$$
+L_{\mathrm{Generator}}(\theta) = -\mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big]
+$$
+
+### Engineering the theoretical constraint: Lipschitz
+
+The **supremum constraint $\|f\|_L \le 1$** requires $f$ to be **1-Lipschitz**: $\|f(x_1) - f(x_2)\| \le \|x_1 - x_2\|$ for all pairs.
+
+The constraint is physically necessary. Without it, because real and generated samples are spatially separated, the critic can send the score gap to $+\infty$ by unbounded amplification of linear-layer weights. 1-Lipschitzness is a rigid yardstick: local slope of the critic is at most 1 everywhere ($\|\nabla_x f(x)\| \le 1$).
+
+Maintaining Lipschitz continuity has gone through two stages:
+
+1. **Weight clipping**. Early WGAN hard-clips every critic weight matrix into a fixed interval $[-c, c]$. The implementation is crude; weights polarize at $\pm c$, and the critic degenerates into a simple piecewise-linear map, losing the ability to learn higher-order features.
+2. **Gradient penalty (WGAN-GP)**. Gulrajani et al. (2017), using a necessary and sufficient condition for differentiable functions, apply a two-sided penalty on gradient magnitude at random linear interpolants $\hat{x} = \epsilon x + (1 - \epsilon)\tilde{x}$ between real $x \sim P_r$ and generated $\tilde{x} \sim P_g$ ($\epsilon \sim U(0, 1)$):
+   $$
+   L_{\mathrm{GP}} = \mathbb{E}_{\hat{x}}\left[ \big( \|\nabla_{\hat{x}} f_\phi(\hat{x})\|_2 - 1 \big)^2 \right]
+   $$
+   The term is added to the critic loss. Differentiable optimization is retained, and 1-Lipschitzness is locked on the transport manifold between the two distributions.
+
+Output semantics must be stated: **$f_\phi(x)$ is an unbounded real number — a geometric height after mapping distribution discrepancy — and has no posterior classification meaning.**
+
+WGAN solves vanishing gradients under non-overlapping manifolds, but the adversarial route never leaves its game structure: the computational graph still depends on minimax alternation between generator and discriminator. Alternating derivatives readily produce limit-cycle oscillation around saddle points, so update steps and epoch ratios must be balanced carefully (for example five critic steps per generator step).
+
+Is there a different geometric view that neither requires a full density nor unstable two-network adversarial training, but instead builds a stable single-network regression on a local spatial field of the distribution?
+
+That is the second parallel route: **score matching**.
+
+---
+
+## Score matching
+
+:::info[At a Glance]
+**Score matching and denoising diffusion objectives (score matching and DSM)**
+
+- **Definition**: $L_{\mathrm{DSM}}(\theta) = \frac{1}{2}\mathbb{E}_{x_0, \boldsymbol{\epsilon}}\big[\|s_\theta(x_0 + \sigma\boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma}\|_2^2\big]$. A clean image $x_0$ is corrupted by standard Gaussian noise $\sigma\boldsymbol{\epsilon}$. The network $s_\theta$ observes the noisy sample and outputs a spatial vector of the same shape, targeting $-\boldsymbol{\epsilon}/\sigma$ (the reverse vector toward the clean data manifold). The objective is ordinary single-network MSE regression.
+- **Optimum**: at a global minimum, $s_\theta(x)$ equals the score $\nabla_x \log p_\sigma(x)$ of the noisy marginal. The score at each coordinate points in the steepest local increase of probability density. In modern diffusion models (DDPM) the predicted noise residual $\boldsymbol{\epsilon}_\theta$ and the score are algebraically equivalent: $\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)$.
+- **Why this design**: unnormalized densities $\tilde{p}_\theta(x)$ are often easy, but the high-dimensional partition function $Z(\theta) = \int \tilde{p}_\theta(x)\,\mathrm{d}x$ cannot be integrated. Differentiating the score with respect to data coordinates $x$ kills the constant $\nabla_x \log Z(\theta) = \mathbf{0}$. Fitting the true score by integration by parts removes the unknown data density but introduces the trace of a high-dimensional Jacobian, which is computationally infeasible. DSM applies a known Gaussian perturbation so that the conditional perturbation score is explicitly $-\boldsymbol{\epsilon}/\sigma$, eliminating the Jacobian trace.
+- **Scope and limits**: the training criterion of diffusion and score-based generators (NCSN, DDPM, Score SDE). A single forward network is trained with quadratic Euclidean regression, free of adversarial oscillation and saddle instability. Cost moves to sampling: unlike a GAN, a single forward pass does not produce an image. Generation starts from Gaussian white noise and iterates Langevin denoising for tens to thousands of steps along the learned score field, so sampling cost is substantially higher than for GANs.
+:::
+
+Score matching (Hyvärinen, 2005) has a different philosophy from adversarial comparison: rather than searching for an optimal test function over two distributions as wholes, it **matches the local log-gradient vector field of the density throughout sample space**.
+
+Three interlocking obstacles must be solved:
+
+1. Model side: how to escape the unknown partition function.
+2. Data side: how to face the unknown true data density.
+3. Computation side: how to avoid the trace of a very high-dimensional Jacobian.
+
+### Score function and elimination of the partition function
+
+For any continuous density $p(x)$, the **score function** is the first-order gradient of the log-density with respect to **data coordinates $x$**:
+
+$$
+s(x) \triangleq \nabla_x \log p(x)
+$$
+
+Many complex high-dimensional continuous distributions can be written in unnormalized energy form:
+
+$$
+p_\theta(x) = \frac{\tilde{p}_\theta(x)}{Z(\theta)}
+$$
+
+The numerator $\tilde{p}_\theta(x) > 0$ is a scalar computable by an unnormalized deep energy network; the denominator $Z(\theta) = \int \tilde{p}_\theta(x) \, \mathrm{d}x$ is the partition function over the full data space. Because that integral cannot be evaluated in high-dimensional perceptual space, classical maximum likelihood is paralyzed.
+
+Taking logs and then a spatial derivative:
+
+$$
+\log p_\theta(x) = \log \tilde{p}_\theta(x) - \log Z(\theta)
+$$
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x) - \nabla_x \log Z(\theta)
+$$
+
+The second term on the right: $Z(\theta) = \int \tilde{p}_\theta(x') \, \mathrm{d}x'$ is a scalar after integration over $x'$, determined entirely by $\theta$ and **strictly independent of the particular data point $x$**.
+
+Hence the spatial derivative of the constant is the zero vector:
+
+$$
+\nabla_x \log Z(\theta) = \mathbf{0}
+$$
+
+The core identity of score matching follows:
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x)
+$$
+
+This algebraic cancellation removes the model's normalization constraint: **no matter how intractable $Z(\theta)$ is, a spatial derivative in the input coordinates eliminates it.** Score-based comparison does not compute any normalizing constant.
+
+### Objective derivation: integration by parts removes the true distribution
+
+With the partition function gone, the two vector fields are compared. In theory a network $s_\theta(x)$ is trained to match the true data score in mean square over the whole space:
+
+$$
+L_{\mathrm{SM}}(\theta) = \frac{1}{2} \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \big\| s_\theta(x) - \nabla_x \log p_{\mathrm{data}}(x) \big\|_2^2 \right]
+$$
+
+A data-side contradiction appears immediately: **the analytic form $p_{\mathrm{data}}(x)$ is the unknown modeling target, so $\nabla_x \log p_{\mathrm{data}}(x)$ is equally unknown.** If the supervision cannot be computed, the loss cannot be evaluated.
+
+Hyvärinen (2005) resolves this by high-dimensional **integration by parts**. Expand the squared norm into three terms:
+
+$$
+\frac{1}{2} \| s_\theta(x) \|_2^2 - s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) + \frac{1}{2} \| \nabla_x \log p_{\mathrm{data}}(x) \|_2^2
+$$
+
+The last term does not depend on $\theta$ and may be dropped in backpropagation. Write the cross term as an integral:
+
+$$
+\mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) \right] = \sum_{i=1}^D \int s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x
+$$
+
+Assume the true density vanishes at infinity (regular boundary condition $\lim_{\|x\| \to \infty} p_{\mathrm{data}}(x) s_\theta(x) = \mathbf{0}$). Integration by parts on each coordinate $x_i$ gives
+
+$$
+\int_{-\infty}^{\infty} s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x_i = \underbrace{\Big[ s_{\theta, i}(x) p_{\mathrm{data}}(x) \Big]_{-\infty}^{\infty}}_{= 0} - \int_{-\infty}^{\infty} p_{\mathrm{data}}(x) \frac{\partial s_{\theta, i}(x)}{\partial x_i} \, \mathrm{d}x_i
+$$
+
+Summing over all $D$ dimensions, the partial derivatives assemble into the trace of the Jacobian of the output field (the divergence $\operatorname{div} s_\theta(x)$):
+
+$$
+\sum_{i=1}^D \frac{\partial s_{\theta, i}(x)}{\partial x_i} = \operatorname{tr}\big(\nabla_x s_\theta(x)\big)
+$$
+
+Substituting back yields a closed objective that **does not contain the true data score explicitly**:
+
+$$
+J_{\mathrm{SM}}(\theta) = \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \operatorname{tr}\big(\nabla_x s_\theta(x)\big) + \frac{1}{2} \| s_\theta(x) \|_2^2 \right]
+$$
+
+Data-side elimination is complete: the explicit data density is not needed. Real samples $x \sim p_{\mathrm{data}}$ suffice; summing the diagonal of the Jacobian of the network output with respect to the input fits the true spatial score field unbiasedly.
+
+### Computational reduction: denoising score matching (DSM)
+
+Original score matching immediately hits a third barrier on high-dimensional perceptual data: **the cost of the Jacobian trace**.
+
+To compute $\operatorname{tr}(\nabla_x s_\theta(x)) = \sum_{i=1}^D \frac{\partial s_{\theta, i}}{\partial x_i}$, backpropagation must take a partial derivative of every output dimension with respect to the input. For a three-channel $256 \times 256$ image, $D \approx 1.96 \times 10^5$. One batch of the loss would require nearly two hundred thousand autodiff backward passes, which is infeasible.
+
+To avoid the Jacobian trace, Pascal Vincent (2011) proposed **denoising score matching (DSM)**. The idea: **rather than differentiate on the clean manifold, apply a known Gaussian perturbation to the data.**
+
+Let $x_0 \sim p_{\mathrm{data}}$ be clean data. Inject Gaussian noise of variance $\sigma^2$:
+
+$$
+\tilde{x} = x_0 + \sigma \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+The conditional perturbation given $x_0$ is a known Gaussian kernel $q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$. The log-gradient in space has a closed form:
+
+$$
+\nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) = - \frac{\tilde{x} - x_0}{\sigma^2} = - \frac{\boldsymbol{\epsilon}}{\sigma}
+$$
+
+:::note[Gaussian Distribution]
+See the At a Glance block in article 1, section 2. Here the Gaussian is the conditional perturbation kernel $q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$: an isotropic Gaussian centered at the clean sample $x_0$.
+
+The identity used above is a characteristic property of the Gaussian: the gradient of its log-density (the score) is an affine function that points linearly toward the center everywhere. Feasibility of the closed-form DSM regression target depends entirely on this fact.
+:::
+
+Vincent proved that fitting the known conditional score in mean square on the perturbation distribution is, in expectation, strictly equivalent to fitting the true score of the noisy marginal (see appendix A). The loss therefore collapses to quadratic Euclidean regression:
+
+$$
+L_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\left[ \left\| s_\theta(x_0 + \sigma \boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma} \right\|_2^2 \right]
+$$
+
+The Jacobian trace disappears. Training reduces to a standard regression problem with one forward and one backward pass.
+
+### Sampling: Langevin dynamics
+
+Route A (WGAN), once trained, has a ready generator $G_\theta(z)$; sampling is a single forward pass. Route B, once trained, yields only a **static spatial vector field** $s_\theta(x)$, not a generator that emits images.
+
+How are real samples produced from a vector field? That is the role of **Langevin dynamics**.
+
+In physics, Langevin dynamics describes force-driven migration and thermal diffusion of a particle in a potential. In the score field, start from Gaussian white noise $x_0 \sim \mathcal{N}(0, \mathbf{I})$ and iterate gradient ascent interleaved with noise injection:
+
+$$
+x_{t+1} = x_t + \frac{\alpha_t}{2} s_\theta(x_t) + \sqrt{\alpha_t} \mathbf{z}_t, \quad \mathbf{z}_t \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+The first term is driven by $s_\theta(x_t) \approx \nabla_x \log p(x)$ and pushes coordinates uphill along the steepest density increase, seeking the high-density data manifold. The second term injects Gaussian noise so particles do not freeze at local extrema, preserving global exploration. As $\alpha_t \to 0$ and $T \to \infty$, the stationary distribution of the Markov chain converges to the data distribution.
+
+Modern diffusion models (for example DDPM, Ho et al., 2020) are the unified engineering form of denoising score matching and discretized Langevin dynamics (or reverse SDEs) under a multi-scale noise schedule. Predicted noise residuals and the score field satisfy
+
+$$
+\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)
+$$
+
+The loss is formally isomorphic to multi-scale DSM. The score-matching route then closes: model elimination, data elimination, Jacobian elimination, and multi-step sampling.
+
+---
+
+## Route comparison: adversarial critics versus score matching
+
+After the derivations, the two routes can be placed on one table:
+
+| Dimension | Adversarial route (WGAN) | Score-matching route (DSM) |
+| :--- | :--- | :--- |
+| **Object compared** | Transport distance between two distributions on a measure space | Log-gradient vector fields of two densities in sample space |
+| **How explicit likelihood is avoided** | Kantorovich duality outsources the distance to a critic network | Differentiation in data coordinates cancels $\nabla_x \log Z = \mathbf{0}$ |
+| **Core constraint / device** | 1-Lipschitz (weight clipping / gradient penalty) | Integration by parts removes unknown density; Gaussian noise removes Jacobian trace |
+| **Loss form** | Two-network minimax (adversarial) | Single-network quadratic MSE |
+| **Training dynamics** | Alternating updates; limit cycles and saddle instability | Convex-type quadratic regression; highly stable |
+| **Sampling** | Fast: one generator forward pass from a random latent | Slow: multi-step denoising from white noise (tens to thousands of steps) |
+| **Typical failure** | Mode collapse; overly strong critic, gradient collapse | Too few sampling steps, trajectory drift, accumulated truncation error |
+
+The technical evolution of this series is a **chain of rising dimensionality** in how probability objects are compared:
+
+- In the first six articles, residuals of single predictions or relative geometry of sample pairs are measured in sample space.
+- In article 7, densities are fitted in measure space by maximum likelihood and variational bounds.
+- In this article, when densities cannot be written, algorithms split: **either duality outsources distribution discrepancy to a learnable critic, or the vector field of density increase is aligned in the spatial tangent.**
+
+On either route, a shared engineering fact remains: **a steadily falling objective does not guarantee concurrent improvement in the physical quality of generated samples.**
+
+---
+
+## Summary and leftover issue: distribution matching versus generation quality
+
+In classification or regression, a monotone drop in validation loss usually tracks a drop in error rate. In generative modeling, distribution objectives and macroscopic evaluation metrics are deeply decoupled.
+
+The “quality” a generator seeks is split, in physical and statistical terms, across independent and even competing axes:
+
+1. **Likelihood**: coverage of probability mass over the whole domain; mathematically prefers smooth low frequencies.
+2. **Sample fidelity / realism**: physical sharpness and plausibility of local high-frequency detail.
+3. **Diversity and coverage**: whether all long-tail classes and shapes in the training set can be sampled in balance, avoiding local mode collapse.
+
+In practice these axes often tear apart:
+
+- A model with excellent negative log-likelihood or WGAN critic loss may still produce images that look blurry.
+- Conversely, a model with extremely sharp local detail may have lost most long-tail diversity and memorized a few high-frequency modes.
+- Common metrics differ in physical meaning: FID (Fréchet Inception Distance) is Wasserstein-2 between two Gaussian approximations in a deep feature space; it is sensitive to mode collapse but is not equivalent to perceived sharpness of a single image. Inception Score (IS) measures only class-prediction confidence and corpus diversity and does not compare against a real test set at all.
+
+This misalignment between loss and evaluation shows a general fact of deep systems engineering: **no single loss independently covers every expectation of a complex perceptual task.**
+
+When a system must jointly satisfy high-frequency fidelity, class semantics, long-tail coverage, and geometric alignment, losses from different statistical mechanisms necessarily share one optimization objective. How those physical quantities are jointly weighted and how their gradients compete is the subject of [composition: joint objectives, gradient structure, and system decisions](./composition).
+
+---
+
+## Appendix A: equivalence of denoising score matching
+
+This appendix completes Vincent's (2011) proof used in section 3.3: fitting the conditional score on the perturbation distribution is, in expectation, strictly equivalent to fitting the true score of the marginal.
+
+Define the marginal of noisy samples $\tilde{x}$ as the convolution of the perturbation kernel with the data distribution:
+
+$$
+q_\sigma(\tilde{x}) = \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0
+$$
+
+The claim is that the following two objectives have identical gradients with respect to $\theta$:
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x}) \|_2^2 \right]
+$$
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \tilde{x} \sim q_\sigma(\tilde{x} \mid x_0)}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) \|_2^2 \right]
+$$
+
+Expand $J_{\mathrm{ESM}}$; the $\theta$-dependent part contains a quadratic term and a cross term:
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{\tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})] + C_1
+$$
+
+Likewise
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)] + C_2
+$$
+
+Because $\mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] = \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2]$, the quadratic terms coincide. It remains to show the cross terms are equal.
+
+Expand the $J_{\mathrm{DSM}}$ cross term:
+
+$$
+\begin{aligned}
+\mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)]
+&= \iint p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0)}{q_\sigma(\tilde{x} \mid x_0)} \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x} \\
+&= \iint p_{\mathrm{data}}(x_0) s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x}
+\end{aligned}
+$$
+
+Interchange integration and differentiation (justified by smoothness of the perturbation kernel):
+
+$$
+\begin{aligned}
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \left( \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \right) \mathrm{d}\tilde{x} \\
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x}) \, \mathrm{d}\tilde{x} \\
+&= \int q_\sigma(\tilde{x}) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x})}{q_\sigma(\tilde{x})} \, \mathrm{d}\tilde{x} \\
+&= \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})]
+\end{aligned}
+$$
+
+This equals the cross term of $J_{\mathrm{ESM}}$. Therefore
+
+$$
+\nabla_\theta J_{\mathrm{DSM}}(\theta) = \nabla_\theta J_{\mathrm{ESM}}(\theta)
+$$
+
+which establishes the mathematical legitimacy of fitting the marginal score by a simple conditional score on noisy data.

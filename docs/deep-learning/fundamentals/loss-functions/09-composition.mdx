@@ -1,0 +1,326 @@
+---
+sidebar_position: 10
+title: "Composition: Joint Objectives, Gradient Structure, and System Decisions"
+description: "Joint NLL, uncertainty weighting, GradNorm, PCGrad, and Nash-MTL: how multiple losses coexist in one network."
+---
+
+# Composition: Joint Objectives, Gradient Structure, and System Decisions
+
+This article addresses **multi-task and multi-output compound systems** (multi-task learning / compound loss): a single backbone drives several branch tasks, emitting predictions of different dimension and physical unit. The training objective is a linearly scalarized weighted sum $\mathcal{L}_{\mathrm{total}} = \sum_i \lambda_i \mathcal{L}_i$. Supervision is a composite of labels of several forms.
+
+In industrial deep-learning systems the assumption of a single pure objective almost never holds. A typical detection-and-instance-segmentation network (for example Mask R-CNN) packs losses of different physical units through linear weights:
+
+$$
+L_{\mathrm{total}} = L_{\mathrm{cls}} + \lambda_1 L_{\mathrm{box}} + \lambda_2 L_{\mathrm{mask}}
+$$
+
+The first term is discrete-class cross-entropy; the second is continuous box geometry (Smooth L1 or CIoU); the third is per-pixel binary cross-entropy or soft Dice on masks.
+
+The fundamental question is: **are the summands on either side of the plus sign jointly describing one underlying probability system, or are they unrelated business metrics lashed to the same backpropagation rope because of compute and model-reuse constraints?**
+
+If the former, $\lambda_1$ and $\lambda_2$ should be endogenous to a statistical derivation. If the latter, the weights allocate scarce parameter capacity among tasks and decide which objective the optimizer yields to.
+
+## Joint probability: addition from a chain-rule likelihood
+
+:::info[At a Glance]
+**Joint negative log-likelihood (Joint NLL)**
+
+- **Definition**: $L_{\mathrm{joint}} = -\log p(c, t \mid x) = -\log p(c \mid x) - \log p(t \mid x, c)$. In detection, each candidate box carries a class label $c$ and box coordinates $t$. By the chain rule the joint factors as the class marginal times the coordinate conditional given class; the negative log turns the product into a sum: classification cross-entropy plus box regression.
+- **Optimum**: $p(c, t \mid x)$ matches the true joint posterior. Minimizing the sum is the same mathematical goal as predicting class and location correctly in the statistical sense.
+- **Why this design**: the plus in $L_{\mathrm{cls}} + \lambda L_{\mathrm{box}}$ is often treated as an empirical collage, with $\lambda$ a manual hyperparameter. Joint likelihood shows that, in a proper probability model, the plus is the logarithm splitting a conditional product; if coordinates have Gaussian noise of variance $\sigma^2$, the second term expands to $\frac{1}{2\sigma^2}\|t - \mu\|^2$, and the relative weight $\frac{1}{2\sigma^2}$ is set by the measurement scale of coordinates, not by an arbitrary claim that localization is “several times more important” than classification.
+- **Scope and limits**: tasks whose output branches have a rigorous generative model. In real detectors the assumption loosens in two places: box regression often uses non-probabilistic set-geometry surrogates (GIoU), only a coarse approximation to a Gaussian likelihood; classification and regression heads share a backbone, so deterministic features replace ideal conditional random variables and the two branches compete for representation.
+:::
+
+The most natural and theoretically complete origin of multi-objective losses is **joint likelihood** in statistics.
+
+In object detection, each selected candidate carries two attributes: a discrete class $c \in \{1, \dots, K\}$ and four continuous box coordinates $t \in \mathbb{R}^4$. In a probabilistic graphical model, given image features $x$, the joint posterior factors by the chain rule:
+
+$$
+p(c, t \mid x) = p(c \mid x) \cdot p(t \mid x, c)
+$$
+
+**This factorization is an identity of probability measures; it does not assume conditional independence of class and coordinates.** The first factor is the class posterior; the second is the conditional distribution of geometry given class.
+
+Maximum likelihood applied to the joint, by monotonicity of the logarithm, **turns the product into a sum**:
+
+$$
+-\log p(c, t \mid x) = -\log p(c \mid x) - \log p(t \mid x, c)
+$$
+
+The first term on the right is the discrete classification loss $L_{\mathrm{cls}}$; the second is the continuous box regression loss $L_{\mathrm{box}}$.
+
+This answers the opening question: **under joint likelihood, the plus between classification and regression is not an engineering collage; it is the logarithm splitting a chain-rule product. Relative weights are, in theory, endogenous to the scale of the probability model.**
+
+The theoretical limits of this joint likelihood in modern practice must be stated at once:
+
+1. **Surrogate relaxation of the likelihood**. Box regression typically uses the set-geometry surrogates of article 3 (GIoU, CIoU). Those losses come from a smooth relaxation of set overlap and correspond to a strict Gaussian conditional NLL only qualitatively near an optimum; they do not close under measure-theoretic integration.
+2. **Feature contention from shared representation**. In a shared backbone, classification and regression heads share one extractor. The chain-rule formula still holds, but the two branches apply opposing pulls on shared-weight gradients (the gradient conflict of section 4).
+
+## Parameter priors: regularization under MAP
+
+:::info[At a Glance]
+**Maximum a posteriori estimation and weight decay (MAP and weight decay)**
+
+- **Definition**: $L(\theta) = -\log p(\mathcal{D} \mid \theta) + \frac{\lambda}{2}\|\theta\|_2^2$. The first term is negative log-likelihood on the training set $\mathcal{D}$ (for example classification cross-entropy); the second is weight decay ($L_2$ regularization). By Bayes' theorem this sum equals, up to a constant, the negative log of the parameter posterior $p(\theta \mid \mathcal{D})$, provided a zero-mean isotropic Gaussian prior $\theta \sim \mathcal{N}(0, \sigma_\theta^2 \mathbf{I})$ with $\lambda = \frac{1}{\sigma_\theta^2}$.
+- **Optimum**: the MAP point in parameter space. $\sigma_\theta^2$ is how tightly the modeler believed, before seeing data, that parameters should stay near the origin: smaller $\sigma_\theta^2$ (tighter prior) means larger $\lambda$ and a stronger pull toward the origin.
+- **Gradient mechanism**: the regularizer contributes $\lambda \theta$, linear in the parameters and pointing at the origin. In SGD each step multiplies weights by $(1 - \eta\lambda)$ ($\eta$ the learning rate) before adding the data gradient — hence the name “weight decay.”
+- **Scope and limits**: a default regularizer for deep nets. Dimensional consistency matters: the derivation sums likelihood over all $N$ samples; if implementation uses a batch-mean cross-entropy, the coded weight-decay coefficient must be scaled as $\frac{1}{N\sigma_\theta^2}$ to keep prior variance unchanged. The prior variance $\sigma_\theta^2$ is a static hyperparameter and must not be confused with the per-sample observation noise $\sigma^2(x)$ of article 1.
+:::
+
+Besides joint likelihood among task observations (the first kind of addition), a second ubiquitous addition in deep learning is **task empirical loss plus a parameter regularizer**.
+
+In a standard classifier the objective is cross-entropy plus weight decay ($L_2$):
+
+$$
+L(\theta) = L_{\mathrm{CE}}(\theta) + \frac{\lambda}{2} \|\theta\|_2^2
+$$
+
+This is often treated as an engineering device to stop weights from growing without bound, or even as a “second auxiliary error rate.”
+
+In Bayesian inference the combination is the expansion of **maximum a posteriori (MAP)** estimation.
+
+:::note[Gaussian Distribution]
+See the At a Glance block in article 1, section 2. Here the Gaussian is no longer local observation noise on the data but a prior belief on the global parameter space: $\theta \sim \mathcal{N}(0, \sigma_\theta^2 \mathbf{I})$.
+
+The negative Gaussian log-density is strictly proportional to $\|\theta\|_2^2$, which is the algebraic origin of “$L_2$ regularization equals Gaussian MAP.” A tighter prior (smaller $\sigma_\theta^2$) yields a larger penalty coefficient $\lambda$.
+:::
+
+Let $\theta \in \mathbb{R}^D$ not be a fully free deterministic variable, but obey, before initialization, a zero-mean isotropic Gaussian prior $p(\theta) = (2\pi \sigma_\theta^2)^{-D/2} \exp\left( -\frac{\|\theta\|_2^2}{2\sigma_\theta^2} \right)$. By Bayes' rule, given $\mathcal{D}$,
+
+$$
+p(\theta \mid \mathcal{D}) \propto p(\mathcal{D} \mid \theta) \cdot p(\theta)
+$$
+
+Negative logs turn posterior maximization into a sum to be minimized:
+
+$$
+-\log p(\theta \mid \mathcal{D}) = -\log p(\mathcal{D} \mid \theta) - \log p(\theta) + C
+$$
+
+Substitute i.i.d. likelihood and the Gaussian parameter prior:
+
+$$
+-\log p(\theta \mid \mathcal{D}) = -\sum_{i=1}^N \log p(y_i \mid x_i, \theta) + \frac{1}{2\sigma_\theta^2} \|\theta\|_2^2 + C'
+$$
+
+This names the second kind of addition: **the regularizer is not a second independent task error; it is a prior belief on model capacity imposed before seeing data.** Under a full-sample likelihood sum, the coefficient is the reciprocal of prior variance: $\lambda = \frac{1}{\sigma_\theta^2}$.
+
+A distinction: the VAE objective of article 7, section 2, $L_{\mathrm{VAE}} = -\mathbb{E}_{q}[\log p(x \mid z)] + D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$, also contains a prior term, but that KL acts **between the variational posterior of the latent $z$ and the generative prior**, a latent structure inside the data flow. MAP regularization here acts **on the network weights $\theta$ themselves**. The two sit at different levels.
+
+---
+
+## Heuristic multi-objective weighting: scalarization and the Pareto front
+
+When sub-losses come from entirely different evaluation systems (for example an autonomous-driving network that jointly predicts continuous depth, discrete lane classification, and instance boxes), the system cannot retreat to pure joint likelihood or a parameter prior. The tasks lack a clean factorization.
+
+The most common engineering device is then **linear scalarization**:
+
+$$
+L_{\mathrm{multi}}(\theta) = \sum_{m=1}^M \lambda_m L_m(\theta), \quad \lambda_m > 0
+$$
+
+Mathematically, linear scalarization folds a vector-valued optimization problem in a high-dimensional performance space into a one-dimensional real objective by a set of hand-chosen scalar weights.
+
+A common illusion must be discarded: **unless the two tasks share the same generative physics, the parameter $\theta_1^\star$ that globally minimizes $L_1$ and the parameter $\theta_2^\star$ that globally minimizes $L_2$ almost always sit apart in parameter space.**
+
+In most real settings there is no “utopian” parameter that attains every single-task extremum at once. Feasible solutions that cannot be improved in every coordinate form a non-convex **Pareto front** in performance space:
+
+![Pareto front in a two-objective loss plane: $\theta_1^\star$ and $\theta_2^\star$ are the two single-task optima; the orange dashed line is a supporting hyperplane of the linear weighting $\lambda_1 L_1 + \lambda_2 L_2 = c$; the tangency is the compromise operating point under that weight; the dent in the middle is the non-convex segment that linear scalarization cannot reach. The figure is a schematic of the trade-off, not a measurement from a particular experiment.](/img/dl_img/loss-functions/pareto-front-nonconvex.png)
+
+By definition, at any point on the front, further reducing task 1's loss necessarily worsens task 2.
+
+Therefore the hand-set ratio $\lambda_1 : \lambda_2$ does not decide whether the model becomes “more correct.” Geometrically it is the normal of a supporting hyperplane; **its only physical role is to pick a particular trade-off operating point on the Pareto front**. Raising $\lambda_1$ only instructs the network to cede more parameter degrees of freedom and feature capacity to task 1.
+
+Linear scalarization has a **geometric blind spot** long noted in multi-objective optimization:
+
+The “normal cutting the front” mapping **works only where the Pareto front is locally strictly convex**. When tasks compete nonlinearly, the front often has non-convex / concave dents. For any Pareto-optimal point on a dent, no search over nonnegative $(\lambda_1, \lambda_2)$ ever places the minimizer of the linear combination inside the dent; minima sit only at the outer convex endpoints.
+
+That is: **linear scalarization cannot reach every optimum on a non-convex front; and dynamically, naive addition of weights also causes more hidden damage at the level of gradients.**
+
+---
+
+## Gradient conflict in multi-task optimization: scale mismatch and opposite directions
+
+Traditional multi-task tuning watches only scalar forward losses (for example “classification is 0.2, box regression is 4.0, so divide the regression loss by 20”).
+
+What actually drives shared deep parameters is the **gradient vector** from backpropagation, not the forward scalar. By linearity of differentiation, the update of shared backbone parameters $\theta$ is a linear combination of task gradients:
+
+$$
+\mathbf{g}_{\mathrm{total}} = \nabla_\theta L_{\mathrm{multi}} = \lambda_1 \mathbf{g}_1 + \lambda_2 \mathbf{g}_2
+$$
+
+In vector space this superposition meets two dynamical obstacles: **scale imbalance** and **directional conflict**.
+
+### Scale conflict: gradient-norm domination
+
+The norm $\|\mathbf{g}_m\|_2$ depends not only on the absolute size of $L_m$ but on head architecture, activation saturation, and distance in parameter space.
+
+A common imbalance: a task has a small forward loss but very high local curvature in deep features, so backpropagation produces a huge gradient ($\|\mathbf{g}_1\| \gg \|\mathbf{g}_2\|$). Even with equal weights $\lambda_1 = \lambda_2 = 1$, the total gradient is monopolized by task 1. Task 2's effective step is compressed to noise; it starves.
+
+Norm-level domination is why industry uses dynamic norm equalization (for example GradNorm, which rescales $\lambda_m$ from the relative evolution of each task's $L_2$ gradient norm versus its initial state). Norm equalization can change length, not direction.
+
+### Directional conflict and relief: orthogonal projection (PCGrad)
+
+A more severe crisis is an **obtuse angle between gradient vectors**: the two tasks want to update shared parameters in colliding directions:
+
+$$
+\mathbf{g}_1 \cdot \mathbf{g}_2 < 0 \quad \iff \quad \cos\langle \mathbf{g}_1, \mathbf{g}_2 \rangle < 0
+$$
+
+![PCGrad gradient projection: left, the two gradients form an obtuse angle, a first-order conflict $g_1 \cdot g_2 < 0$; right, the components pointing opposite the other gradient (purple dotted) are cut away, and the inner product of the projected gradients becomes positive.](/img/dl_img/loss-functions/pcgrad-projection.png)
+
+On the left the angle is obtuse: stepping along either gradient raises the other loss to first order. On the right the anti-aligned segment of each gradient (purple dotted) is removed, so the remaining projections no longer drag each other. Note that $\mathbf{g}_1^{\mathrm{proj}}$ on the right is not horizontal: it is the projection of $\mathbf{g}_1$ onto the normal plane of $\mathbf{g}_2$, orthogonal to $\mathbf{g}_2$, still biased toward the original side.
+
+When the inner product is negative, stepping along task 1 **necessarily raises task 2's loss to first order**. The two update dynamics cancel in parameter space, so the network oscillates at deep saddles or narrow valleys and stalls at a false convergence.
+
+To remove this internal friction from a shared backbone, modern multi-task methods reconstruct gradient geometry in vector space. The representative method is **PCGrad** (Projecting Conflicting Gradients; Yu et al., 2020):
+
+When $\mathbf{g}_i \cdot \mathbf{g}_j < 0$, the algorithm does not sum; it cuts the component of each gradient that harms the other. Concretely, project $\mathbf{g}_i$ orthogonally onto the normal hyperplane of $\mathbf{g}_j$:
+
+$$
+\mathbf{g}_i^{\mathrm{proj}} = \mathbf{g}_i - \frac{\mathbf{g}_i \cdot \mathbf{g}_j}{\|\mathbf{g}_j\|_2^2} \, \mathbf{g}_j
+$$
+
+Symmetrically,
+
+$$
+\mathbf{g}_j^{\mathrm{proj}} = \mathbf{g}_j - \frac{\mathbf{g}_j \cdot \mathbf{g}_i}{\|\mathbf{g}_i\|_2^2} \, \mathbf{g}_i
+$$
+
+After projection, $\mathbf{g}_i^{\mathrm{proj}} \cdot \mathbf{g}_j = 0$. Stepping along the combined projected vector does not, at least in a first-order Taylor expansion, drag any task backward.
+
+(Note: when $M > 2$, projections are applied pairwise in a random task order. Later projections can undo earlier orthogonality, so PCGrad is a heuristic relaxation in the many-task case and does not theoretically guarantee pairwise non-conflict.)
+
+---
+
+## Adaptive multi-task weighting: homoscedastic uncertainty
+
+:::info[At a Glance]
+**Multi-task homoscedastic uncertainty weighting**
+
+- **Definition**: $L(\theta, \sigma_1, \dots, \sigma_M) = \sum_{m \in \text{regression}} \left( \frac{1}{2\sigma_m^2} L_m(\theta) + \log \sigma_m \right) + \sum_{m \in \text{classification}} \left( \frac{1}{\sigma_m^2} L_m(\theta) + \log \sigma_m \right)$. Each task $m$ gets a trainable scalar $\sigma_m$ for that task's inherent, input-independent homoscedastic noise. The objective is a multi-task joint NLL with noise parameters.
+- **Optimum**: freeze $\theta$ and set the stationary derivative in $\sigma_m$ to zero; for regression, $\sigma_m^2 = L_m$. Optimal variance equals the current mean loss, so the effective weight is $\frac{1}{2\sigma_m^2} = \frac{1}{2 L_m}$. Losses of different units are automatically rescaled to the same order.
+- **Balance**: $\log \sigma_m$ is an indispensable barrier. Without it the optimizer would send every $\sigma_m \to \infty$ and drive the total loss to a trivial zero; with it, enlarging $\sigma_m$ has a cost. The algebra is isomorphic to $\frac{1}{2}\log \sigma^2(x)$ in heteroscedastic regression (article 1, section 6).
+- **Scope and limits**: multi-task systems that mix regression and classification with wildly different physical units (for example joint depth, semantic segmentation, and surface normals). It only adapts scalar loss scale; it does not cure the angular gradient conflicts of section 4. Because effective weight is inverse to loss size, early training can treat a still-unlearned but critical hard task as high-noise and over-suppress it.
+:::
+
+Manual $\lambda_m$ is limited by non-convex Pareto blind spots and by gradient-norm imbalance. Can multi-task weights be updated endogenously inside a differentiable graph?
+
+**Homoscedastic uncertainty weighting** (Kendall et al., 2018) gives a derivation from Bayesian multi-task modeling.
+
+### Likelihood model and the weighted loss
+
+In Bayesian statistics, noise splits into two kinds: local observation noise that varies strongly with $x$ (heteroscedastic aleatoric uncertainty of article 1, section 6); and **global inherent noise fixed by sensor physics or task abstraction (homoscedastic uncertainty)**.
+
+Let the system have $M$ parallel branches. Write each task's shared homoscedastic noise as $\sigma_m^2 > 0$ ($m = 1, \dots, M$).
+
+For continuous regression (for example depth), take a Gaussian likelihood with mean equal to the network prediction $f_m^\theta(x)$ and scale $\sigma_m^2$:
+
+$$
+p(y_m \mid f_m^\theta(x)) = \frac{1}{\sqrt{2\pi\sigma_m^2}} \exp\left( -\frac{\|y_m - f_m^\theta(x)\|_2^2}{2\sigma_m^2} \right)
+$$
+
+For discrete classification (for example semantic segmentation), temperature-scale unnormalized logits by $\sigma_m^2$:
+
+$$
+p(y_m \mid f_m^\theta(x)) = \frac{\exp\big(\frac{1}{\sigma_m^2} f_{m, c}^\theta(x)\big)}{\sum_{c'} \exp\big(\frac{1}{\sigma_m^2} f_{m, c'}^\theta(x)\big)}
+$$
+
+Assume branch observations are conditionally independent given shared deep features. The joint negative log-likelihood is
+
+$$
+L(\theta, \sigma_1, \dots, \sigma_M) = -\sum_{m=1}^M \log p(y_m \mid f_m^\theta(x), \sigma_m)
+$$
+
+Substitute regression and classification branches (classification uses the temperature-scaling expansion of the original paper, Sec. 3.2) to obtain the **adaptive multi-task weighted loss**:
+
+$$
+L(\theta, \sigma_1, \dots, \sigma_M) = \sum_{m \in \text{regression}} \left( \frac{1}{2\sigma_m^2} L_m(\theta) + \log \sigma_m \right) + \sum_{m \in \text{classification}} \left( \frac{1}{\sigma_m^2} L_m(\theta) + \log \sigma_m \right)
+$$
+
+Algebra inside the objective:
+
+1. **Endogenous weights** $\frac{1}{2\sigma_m^2}$: coefficients in front of each task loss are no longer manual hyperparameters but reciprocals of that task's inherent variance.
+2. **Log barrier** $\log \sigma_m$: it blocks the degenerate solution that sends every $\sigma_m \to \infty$ to zero the loss. Doubling variance raises the total through the log term, forcing a maximum-likelihood balance between “raise variance to tolerate error” and “shrink variance to cut the penalty.” The isomorphic term is $\frac{1}{2}\log \sigma^2(x)$ in article 1, section 6.
+
+### Stationary-point analysis and limits
+
+Freeze $\theta$ and set the first partial in $\sigma_m$ to zero:
+
+$$
+\frac{\partial L}{\partial \sigma_m} = -\frac{1}{\sigma_m^3} L_m(\theta) + \frac{1}{\sigma_m} = 0 \quad \implies \quad \sigma_m^2 = L_m(\theta)
+$$
+
+The stationary mechanism: **learned homoscedastic variance $\sigma_m^2$ converges numerically to the current scalar loss of that task**.
+
+Substitute back; the effective regression weight becomes
+
+$$
+w_m = \frac{1}{2\sigma_m^2} = \frac{1}{2 L_m(\theta)}
+$$
+
+That is why different physical units are automatically flattened: if task 1 is millimetre-scale depth ($L_1 \approx 100$) and task 2 is normal cosine error ($L_2 \approx 0.1$), the weighted term $\frac{1}{2\sigma_m^2} L_m$ is pulled to a constant baseline of 0.5.
+
+The mechanism has a serious limit: $\sigma_m^2 = L_m$ cannot distinguish **inherent measurement noise** from **early-training model incapacity**.
+
+- If a task is critical but very hard (dense small-object detection), $L_m$ is naturally high at the start.
+- The optimizer then “wrongly” treats it as high homoscedastic noise and sharply lowers $\frac{1}{2\sigma_m^2}$.
+- That down-weighting can sideline the core task early, so it never gets a chance to converge features.
+
+Uncertainty weighting therefore solves **adaptive alignment of multi-unit loss scales**, but it does not replace top-level business arbitration of task priority, nor does it remove the **negative-inner-product gradient conflict** of section 4.
+
+---
+
+## Decision guide for choosing a loss
+
+The ten articles of the series are now complete. From pointwise means to geometric surrogates, from sample reweighting to latent alignment, from explicit and implicit distribution matching to multi-task gradient scheduling, each evolution of a loss corresponds to a physical contradiction resolved at the level of mathematical optimization.
+
+- **I · Pointwise continuous regression** (article 1): output is a continuous scalar; the choice depends on distribution skew and decision cost.
+  - Unbiased typical value $\to$ **mean** (MSE)
+  - Resistance to extreme outliers $\to$ **median** (MAE)
+  - Asymmetric business cost $\to$ **quantile** (Pinball, $F(a^\star)=\tau$)
+  - Remove zero-point oscillation while remaining robust $\to$ **trimmed mean** (Huber, $C^1$ piecewise)
+- **II · Discrete class decisions** (article 2): output is a class indicator; the choice depends on whether downstream needs calibrated confidence.
+  - Cost-sensitive triage or dynamic thresholds $\to$ **probability-calibration family** (cross-entropy, strictly proper scoring)
+  - Static classification boundary only $\to$ **sign-decision family** (hinge, large-margin SVM)
+- **III · Set geometry** (article 3): the metric is defined in set geometry (shape overlap, contours); independent per-point assumptions collapse.
+  - Discrete set operators are non-differentiable $\to$ **continuous probability-field relaxation** (soft Dice, single-pixel inverse law)
+  - Avoid single-pixel and multi-instance scale bias; repair boundary collapse $\to$ **additional geometric constraints** (IoU $\to$ GIoU $\to$ DIoU $\to$ CIoU; contour distance-transform Boundary Loss)
+- **IV · Sample imbalance and difficulty mismatch** (article 4): the pool has extreme count skew, asymmetric cost, or a sea of uninformative background (inspect the training set for severe label noise).
+  - Static class-frequency imbalance $\to$ **prior balancing** (class weights / effective-number loss)
+  - Asymmetric cost of mistakes $\to$ **cost-sensitive** (cost-sensitive CE / threshold shift)
+  - Background drowning useful gradients $\to$ **dynamic difficulty scaling** (Focal Loss, $(1-p_t)^\gamma$)
+- **V · Weak alignment and latent-structure elimination** (article 5): predictions and labels are not bound pointwise a priori (variable-length sequences or unordered sets).
+  - Monotone variable-length sequences $\to$ **path-probability marginalization (soft elimination)** (CTC, forward–backward DP)
+  - Unordered high-dimensional point sets $\to$ **infimum over the permutation group (hard elimination)** (DETR Hungarian matching)
+- **VI · Relative geometry and manifold metrics** (article 6): correctness is defined by relative distances in feature space; classes often cannot be enumerated in advance.
+  - Relative-margin constraints $\to$ **triplet stretching** (Triplet, $d_{ap} - d_{an} + m$)
+  - Massive negatives, multi-candidate discrimination $\to$ **self-supervised contrastive learning** (InfoNCE, MI lower bound $\log K$)
+  - Discrete rank metrics are non-differentiable $\to$ **pairwise order-probability surrogates** (RankNet, pairwise logistic)
+- **VII · Explicit probability distributions** (article 7): the goal is the data distribution itself, and density values or surrogates must be explicitly computable.
+  - Analytic factorization or everywhere-bijective maps $\to$ **explicit maximum likelihood** (NLL, autoregressive / normalizing flows)
+  - High-dimensional latent marginals are intractable $\to$ **variational evidence lower bound** (VAE, reconstruction $+$ KL prior)
+- **VIII · Implicit generation and tangent gradients** (article 8): the goal is again a high-dimensional distribution, but an analytic likelihood cannot be written.
+  - Non-overlapping low-dimensional manifold supports $\to$ **optimal-transport variational surrogate** (WGAN, 1-Lipschitz dual critic)
+  - Skip unknown partition functions $\to$ **match log-space tangent gradients** (score matching / DSM, vector-field denoising)
+- **IX (a) · Joint likelihood and parameter priors** (article 9): tasks admit a strict chain-rule factorization or a Bayesian parameter belief.
+  - Chain-related observation branches $\to$ **joint NLL** ($-\log p(c) - \log p(t \mid c)$)
+  - Capacity constraint and overfitting control $\to$ **Gaussian MAP weight decay** ($\frac{1}{2\sigma_\theta^2}\|\theta\|_2^2$)
+- **IX (b) · Heterogeneous-unit homoscedastic uncertainty** (article 9): physical units differ sharply and prior task weights are hard to set by hand.
+  - Avoid unbalanced manual tuning $\to$ **end-to-end homoscedastic task noise $\sigma_m^2$** (Kendall uncertainty weighting, $\frac{L_m}{2\sigma_m^2} + \log\sigma_m$)
+- **IX (c) · Microscopic gradient conflict on a shared backbone** (article 9): backpropagated task gradients form an obtuse angle and waste each other.
+  - Remove mutually worsening drag $\to$ **orthogonal projection of conflicting components** (PCGrad)
+
+---
+
+## Closing
+
+A loss function in a machine-learning system is not a passive “scorekeeper” of predictions. It is the geometric hinge connecting data geometry, statistical prior belief, and the dynamics of numerical optimization.
+
+The ten articles of the series keep answering three questions:
+
+1. **Degrees of freedom of statistical semantics**. What is the loss approximating? Conditional means and quantiles (article 1), calibrated posteriors (article 2), generative densities (article 7), or tangent gradient fields (article 8)? Each change of target redefines what “a correct prediction” means.
+2. **Degrees of freedom of spatial topology**. Where is error measured? Pointwise residuals, set-intersection manifolds (article 3), monotone temporal lattices and permutation groups (article 5), relative distances and spherical distributions in embedding space (article 6)? Reconstructing topology resolves non-differentiability and misalignment.
+3. **Degrees of freedom of gradient structure**. How do dynamics unfold in backpropagation? Focal Loss suppressing gradients of easy samples (article 4), a Wasserstein critic holding a 1-Lipschitz slope (article 8), cutting negative-inner-product projections (this article)? Microscopic gradient structure decides whether an optimizer can move stably on a complex high-dimensional surface.
+
+Mastering losses is not memorizing engineering hyperparameters of one formula. It is, when facing a new and complex engineering configuration, seeing through the wall between business metrics and mathematical structure, and deriving from first principles a geometric objective that fits the task.

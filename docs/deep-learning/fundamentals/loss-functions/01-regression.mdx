@@ -1,0 +1,459 @@
+---
+sidebar_position: 2
+title: "Regression: Choosing a Conditional Statistic"
+description: "MSE, MAE, Huber, quantile loss, and heteroscedastic likelihood: how a regression loss pins the predictor to a conditional mean, median, or quantile."
+---
+
+# Regression: Choosing a Conditional Statistic
+
+Start with the most basic continuous regression task. The definition is simple: an input feature vector $X \in \mathbb{R}^d$, a continuous real scalar (or vector) prediction $\hat{Y} \in \mathbb{R}$, and a continuous real label $Y \in \mathbb{R}$.
+
+In many continuous prediction tasks, errors in opposite directions have asymmetric consequences. Duration prediction is an example: in real-time scheduling or resource alerting, underestimating by one second can empty a buffer and cause timeouts or hardware contention; overestimating by one second costs only a little reserved compute. Underestimation and overestimation are not equivalent, and the data themselves often have a right-skewed long tail.
+
+Given the same asymmetric conditional, which number should the model emit as a representative? If the task needs the prediction near the overall average, the mean is the natural candidate. If it needs the midpoint of the distribution, so positive and negative deviations each occur with probability one half, the median fits. If the policy is defensive—tolerate routine overestimates but forbid severe underestimates—the prediction must shift toward the tail and emit a specified high quantile. Those decision requirements correspond to different statistics of the probability distribution. The [overview](./) established that, under an ideal nonparametric hypothesis, a loss is a statistic selector on the conditional.
+
+**This article is a single derivation line driven by first-order stationarity analysis and influence functions.** The argument follows the evolution of the influence function: force that grows linearly with the residual, then absolute-value truncation to a constant sign, then a piecewise-smooth Huber transition, then asymmetric leverage at an arbitrary quantile, ending with a heteroscedastic model.
+
+## Mathematical tool: first-order conditions for a stationary point
+
+The [overview](./) defined the theoretical extremum of a pointwise-decoupled prediction action: $a^\star(x) = \arg\min_a \mathbb{E}_{Y \mid X=x} [\ell(a, Y) \mid X=x]$. In continuous regression, write the residual $r = a - Y$. The loss typically depends on the label only through this residual: there exists a univariate $\rho: \mathbb{R} \to \mathbb{R}$ such that $\ell(a, y) = \rho(a - y)$:
+
+$$
+a^\star(x) = \arg\min_a \mathbb{E}_{Y \mid X=x} \left[ \rho(a - Y) \mid X=x \right]
+$$
+
+This restriction is more than notation. It compresses the action derivative from a bivariate function into a univariate function of the residual; the “influence function” used throughout is exactly that univariate derivative. It also makes the decision rule translation-equivariant in the label: if the conditional is shifted by $c$, the optimal prediction shifts by $c$.
+
+If the objective is differentiable in $a$ almost everywhere, the optimal action $a^\star$ must satisfy a vanishing first derivative:
+
+$$
+\frac{\mathrm{d}}{\mathrm{d}a} \mathbb{E} \left[ \rho(a - Y) \mid X=x \right] = 0
+$$
+
+When the integral meets regularity conditions that let differentiation pass inside the expectation:
+
+$$
+\mathbb{E} \left[ \rho'(a - Y) \mid X=x \right] = 0
+$$
+
+This equation is the unified template for every regression loss in this article. The derivative $\rho'(r)$ determines the weighted shape of the balance equation and therefore locks the geometric location of $a^\star(x)$ in the conditional:
+
+- Squared loss $\rho(r) = \frac{1}{2}r^2$ has linear derivative $\rho'(r) = r$. The first-order condition is $\mathbb{E}[a - Y \mid X=x] = 0$, so $a^\star(x) = \mathbb{E}[Y \mid X=x]$ (the conditional mean).
+- Absolute loss $\rho(r) = |r|$ has step-sign derivative $\rho'(r) = \operatorname{sgn}(r)$. The first-order condition balances probability mass on both sides, so $a^\star(x)$ is the conditional median.
+- Quantile loss assigns asymmetric constant slopes to positive and negative deviations; the first-order condition yields a specified cumulative-probability quantile.
+- Huber loss uses a smooth center and truncated tails; the first-order condition yields a robust **Winsorized mean** (extreme outliers beyond a threshold are pulled to the boundary rather than dropped, then averaged).
+
+The first-order balance is a nonparametric mathematical fact. It does not assume a particular generative distribution. Solving the first-order condition is enough to explain which conditional statistic each loss selects. The rest of the article examines these core losses along the dimensions introduced in the overview.
+
+## Mean squared error (MSE)
+
+:::info[At a Glance: Mean Squared Error (MSE)]
+- **Definition**: per-sample loss $\rho(r) = \frac{1}{2}r^2$, where $r = a - y$ is the residual between prediction $a$ and true value $y$.
+- **Optimum**: the same input $x$ often corresponds to many possible $y$. After sufficient training, the model outputs their average, the conditional mean $\mathbb{E}[Y \mid X=x]$. For the ten right-skewed samples in the [overview](./), MSE predicts the mean 8.0. This is equivalent to maximum likelihood under Gaussian noise.
+- **Gradient**: $\rho'(r) = r$, so each sample's “pull” is proportional to its error. A sample with error 10 pulls ten times as hard as one with error 1; a single mislabeled outlier can warp the prediction curve. Conversely, as error tends to zero the pull tends to zero, so training can settle smoothly near the optimum.
+- **Scope**: suitable for small, symmetric noise with almost no outliers—sensor calibration in a controlled environment, fitting a simulator. For long-tailed data such as service latency or financial returns, MAE or Huber is more stable.
+:::
+
+Mean squared error is the classic default for continuous regression. Write $\rho(r) = \frac{1}{2}r^2 = \frac{1}{2}(a - y)^2$.
+
+### Stationary point: the conditional mean
+
+In real regression, the label $Y$ at input $x$ includes random noise. The same $x$ corresponds to many possible $y$ from a conditional $p(y \mid x)$. The model can emit only one scalar action $a$ to represent the whole distribution. Which statistic does MSE force the model to fit?
+
+Substitute $\rho'(r) = r = a - Y$ into the unified stationarity template $\mathbb{E}[\rho'(a - Y) \mid X=x] = 0$:
+
+$$
+\mathbb{E}[a - Y \mid X=x] = 0 \implies a^\star(x) = \mathbb{E}[Y \mid X=x]
+$$
+
+The second derivative is identically the positive constant 1:
+
+$$
+\frac{\mathrm{d}^2}{\mathrm{d}a^2}\mathbb{E}\left[\frac{1}{2}(a - Y)^2 \mid X=x\right] = 1 > 0
+$$
+
+A constant second derivative of 1 gives two guarantees. The objective is strictly convex on the whole real line, so there are no extra extrema or saddles: the stationary point is the unique global minimizer. The quadratic curvature of the loss surface does not depend on the data distribution or its variance. Under squared loss, the unique nonparametric optimum is always the conditional mean.
+
+#### Probability view: Gaussian maximum likelihood
+
+Besides the nonparametric first-order derivation, MSE also has a parametric maximum-likelihood reading.
+
+:::note[Gaussian Distribution]
+Density $p(y) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\left(-\frac{(y-\mu)^2}{2\sigma^2}\right)$, with location $\mu$ and variance $\sigma^2$.
+
+Symmetric: mean, median, and mode coincide at $\mu$; tails decay as $\exp(-r^2)$, the prototype of a thin-tailed distribution.
+
+Two properties recur later: it is the maximum-entropy distribution given mean and variance constraints; the KL divergence between two Gaussians has a closed form.
+:::
+
+Assume additive Gaussian generation: $Y = \mu(X) + \varepsilon$ with $\varepsilon \sim \mathcal{N}(0, \sigma^2)$ independent of $X$. Given $X = x$, the conditional density of $Y$ is:
+
+$$
+p(y \mid x) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\left( -\frac{(y - \mu(x))^2}{2\sigma^2} \right)
+$$
+
+Negative log-likelihood (NLL):
+
+$$
+-\log p(y \mid x) = \frac{(y - \mu(x))^2}{2\sigma^2} + \frac{1}{2}\log(2\pi\sigma^2)
+$$
+
+If $\sigma^2$ is a known constant, dropping terms that do not depend on $\mu(x)$ makes minimizing NLL equivalent to minimizing squared residual.
+
+Gaussian density decays as $\exp(-r^2)$, a typical **thin-tailed** law. Large errors are then extremely rare; when a large deviation does occur, likelihood collapses and the negative-log penalty rises quadratically.
+
+#### Gradient properties and robustness failure
+
+The first derivative of MSE with respect to the residual is:
+
+$$
+\rho'(r) = r
+$$
+
+The influence function diverges linearly and without bound. Dynamics:
+
+- **Small-error region.** As $r \to 0$, $\rho'(r) \to 0$. The derivative is smooth and decays to zero, so the optimizer is stable near the optimum and does not jump in step size.
+- **Large-error region.** Larger residuals receive larger gradient share. Label errors or sensor faults that inject severe outliers produce huge updates—pull at the far end of a lever—and warp the prediction surface toward the outlier, damaging fit on ordinary samples.
+
+MSE therefore fits clean, symmetric, central-limit-like noise and is extremely sensitive to heavy tails and dirty data.
+
+“Clean, symmetric, smooth” in concrete tasks usually means two things: observation noise is a sum of many small independent perturbations, hence approximately zero-mean and symmetric; outliers are physically impossible or already removed in collection and cleaning. Controlled sensor calibration (temperature, pressure, displacement) is typical: noise is thermal, quantization, and similar small sources, and the operating range is constrained. Surrogate models whose labels come from a deterministic numerical solver are similar: there is no observation noise; error is mostly model capacity. In image reconstruction, if the evaluation metric is MSE or PSNR, squared loss aligns the training objective with the final metric.
+
+Financial returns, service latency, crowdsourced bounding boxes, and failed-sensor readings fail these conditions: thick tails, non-negligible outlier rates, unbounded per-sample gradient. MSE is not forbidden; its estimation variance is then dominated by a few samples and the prediction surface shifts.
+
+These limits concern efficiency and robustness of estimation, not the statistic MSE anchors. Whenever the conditional second moment exists, the population optimum of squared loss remains the conditional mean. Heavy tails change whether that mean can be estimated reliably from a finite sample.
+
+## Absolute error (MAE)
+
+:::info[At a Glance: Absolute Error (MAE / L1)]
+- **Definition**: per-sample loss $\rho(r) = |r|$, with the same residual $r = a - y$ as MSE.
+- **Optimum**: the conditional median, the point with $F(a^\star \mid X=x) = \frac{1}{2}$, where $F$ is the conditional CDF of $Y$. True values fall above and below the prediction with equal probability. For the same ten right-skewed samples, MAE gives the median 7.5, less pulled by large values on the right than the mean 8.0. Equivalent to maximum likelihood under Laplace noise.
+- **Gradient**: for $r \ne 0$, $\rho'(r) = \operatorname{sgn}(r)$. Every sample pulls with magnitude 1; only the direction differs, not the distance. An outlier with error 10 pulls no harder than an ordinary sample with error 1, so one outlier cannot warp the prediction alone. The cost is that near the optimum the gradient remains a full 1 and does not shrink; without learning-rate decay the prediction oscillates about the median.
+- **Scope**: suitable for sensor spikes, wrong labels, or long-tailed noise. It emits a point prediction and does not quantify uncertainty; pair it with learning-rate decay, or switch to Huber for better convergence.
+:::
+
+The fundamental difference between MSE and mean absolute error (MAE) is the shape of the loss curve and of its derivative (the influence function). Squared loss rises quadratically and its derivative diverges linearly; absolute loss $\rho(r) = |r|$ grows linearly in $|r|$, and its derivative is a constant sign off zero.
+
+### Stationary point: the conditional median
+
+The unified template is $\mathbb{E}[\rho'(a - Y) \mid X=x] = 0$. Absolute loss $\rho(r) = |r|$ has a non-differentiable kink at $r = 0$, where the derivative jumps. Passing the differential operator inside the expectation requires a regularity check.
+
+To avoid the kink and to see the true smooth shape of population expected risk, write the piecewise integral and differentiate in $a$ with the Leibniz rule for variable limits. That answers two questions: does the per-sample kink destroy differentiability of the population risk? How does absolute error select the conditional median?
+
+Let $Y \mid X=x$ be continuous with density $p(y \mid x)$ and CDF $F(y \mid x)$. Local conditional expected loss at action $a$ splits into two continuous integrals:
+
+$$
+\mathcal{L}(a) = \mathbb{E}[|a - Y| \mid X=x] = \int_{-\infty}^{a} (a - y) p(y \mid x) \,\mathrm{d}y + \int_{a}^{\infty} (y - a) p(y \mid x) \,\mathrm{d}y
+$$
+
+Leibniz differentiation of limits and integrands in $a$:
+
+$$
+\frac{\mathrm{d}\mathcal{L}(a)}{\mathrm{d}a} = \int_{-\infty}^{a} 1 \cdot p(y \mid x) \,\mathrm{d}y - \int_{a}^{\infty} 1 \cdot p(y \mid x) \,\mathrm{d}y
+$$
+
+The first integral is $P(Y \le a \mid X=x) = F(a \mid X=x)$; the second is $P(Y > a \mid X=x) = 1 - F(a \mid X=x)$. The first derivative simplifies to:
+
+$$
+\frac{\mathrm{d}\mathcal{L}(a)}{\mathrm{d}a} = F(a \mid X=x) - \big(1 - F(a \mid X=x)\big) = 2F(a \mid X=x) - 1
+$$
+
+Set the first derivative to zero:
+
+$$
+2F(a^\star \mid X=x) - 1 = 0 \implies F(a^\star \mid X=x) = \frac{1}{2}
+$$
+
+That is the definition of the conditional median.
+
+The derivation clears a common confusion: the kink is a geometric feature of the per-sample loss $|r|$ at the origin; the median is the stationary point of the *smooth* population expected risk. If the target distribution is continuous, expectation wipes out the kink. Population loss is then $C^1$ everywhere, its first derivative $2F(a \mid x) - 1$ is monotone and continuous, and the unique energy-balance point is the median. Because the absolute-value derivative is $+1$ to the left of $a$ and $-1$ to the right, first-order optimality forces equal cumulative probability mass on both sides of $a^\star$.
+
+#### Probability view: Laplace maximum likelihood
+
+Analogous to MSE and the Gaussian, absolute error is maximum likelihood for the **Laplace distribution** (double exponential).
+
+:::note[Laplace Distribution]
+Density $p(y) = \frac{1}{2b} \exp\left(-\frac{|y - \mu|}{b}\right)$, with location $\mu$ and scale $b$.
+
+Symmetric: mean, median, and mode coincide at $\mu$; variance $2b^2$; tails decay as $\exp(-|r|)$, substantially heavier than Gaussian.
+
+It is the maximum-entropy distribution given a mean-absolute-deviation constraint $\mathbb{E}|Y - \mu|$, pairing with the Gaussian (maximum entropy given a variance constraint) as $L_1$ versus $L_2$.
+:::
+
+Assume $Y = \mu(X) + \varepsilon$ with $\varepsilon$ Laplace of location 0 and scale $b$. Given $X=x$:
+
+$$
+p(y \mid x) = \frac{1}{2b} \exp\left( -\frac{|y - \mu(x)|}{b} \right)
+$$
+
+Negative log-likelihood:
+
+$$
+-\log p(y \mid x) = \frac{|y - \mu(x)|}{b} + \log(2b)
+$$
+
+With $b$ fixed, dropping constants, minimizing NLL is exactly minimizing $|y - \mu(x)|$.
+
+The split between Laplace and Gaussian is **tail thickness**: Gaussian density decays as $\exp(-r^2)$ (thin tails); Laplace decays as $\exp(-|r|)$, with substantially higher tail probability (**heavy-tailed**). Under a Laplace likelihood, large deviations are not vanishingly rare, so log-space penalty grows only linearly in the residual rather than quadratically.
+
+#### Gradient: bounded truncation
+
+By the chain rule in the [overview](./), parameter updates are driven by the influence $\rho'(r)$. For absolute loss, when $r \ne 0$:
+
+$$
+\rho'(r) = \operatorname{sgn}(r)
+$$
+
+The absolute influence is truncated at the constant 1. Numerically: when the residual grows from 1 to 10, squared-error influence grows from 1 to 10 (tenfold sample weight); under absolute error, a residual of 1 and a residual of 10 both back-propagate a gradient of modulus exactly 1.
+
+That is the real mechanism of robust estimation: outliers do not dominate updates not because influence decays to zero at large distance, but because per-sample weight has a hard constant cap.
+
+Absolute loss also applies the same unit slope to positive and negative errors ($+1$ and $-1$). That symmetry is the baseline for quantile loss below: the kink at zero remains, but breaking slope symmetry moves the cumulative probability selected by first-order balance from 0.5 to any prescribed fraction.
+
+#### Optimization: oscillation near the extremum
+
+Constant influence buys noise robustness and costs a dynamical defect. Near the optimum, as $r$ becomes tiny, influence magnitude stays 1 instead of decaying smoothly to zero as under squared error.
+
+In discrete-step gradient updates, crossing the optimum still applies a full-strength gradient. Without careful learning-rate decay, parameters oscillate at fixed step size about the true median and fail to settle at a high-precision stationary point. That stability defect is a main reason Huber loss is widely used in practice.
+
+Historically, least absolute deviations predates the strict formalization of least squares. R. J. Boscovich used a least-absolute-deviation criterion around 1757 when fitting measured meridian arcs; A.-M. Legendre published least squares in 1805, and Gauss in 1809 linked least squares to Gaussian maximum likelihood. On the probability side, P.-S. Laplace showed that double-exponential errors make the sample MLE coincide with least absolute deviations. Early users introduced the criteria for geometric reasons such as suppressing outliers; the strict distributional derivations were added later.
+
+## Huber loss: piecewise truncation
+
+:::info[At a Glance: Huber Loss (Smooth L1)]
+- **Definition**: $\frac{1}{2}r^2$ when $|r| \le \delta$; $\delta |r| - \frac{1}{2}\delta^2$ when $|r| > \delta$. The threshold $\delta$ splits ordinary from anomalous error; subtracting $\frac{1}{2}\delta^2$ joins the pieces at $|r| = \delta$.
+- **Optimum**: a Winsorized mean. True values farther than $\delta$ from the current prediction are not dropped; they are pulled to the boundary $a \pm \delta$ and then averaged. In formulas, $a^\star(x) = \mathbb{E}[\operatorname{clip}(Y, a^\star(x) - \delta, a^\star(x) + \delta) \mid X=x]$. $a^\star$ appears on both sides because “how far is far” depends on the prediction itself.
+- **Gradient**: inside $\delta$, $\rho'(r) = r$, as with MSE—closer to the optimum, weaker pull, smooth convergence. Beyond $\delta$, $\rho'(r) = \delta \operatorname{sgn}(r)$, as with MAE, pull capped at $\delta$. With $\delta = 1$, a sample of error 0.5 pulls with 0.5; an outlier of error 10 still pulls with only 1.
+- **Scope**: tasks that need both smooth convergence and outlier resistance; bounding-box coordinate regression in detection (Smooth L1) is a common case. The extra hyperparameter $\delta$ encodes “how large an error counts as anomalous” and must match the noise scale: $\delta \to \infty$ recovers MSE; $\delta \to 0$ (after scaling) approaches MAE.
+:::
+
+To remove numerical oscillation of absolute error near the origin while keeping tail robustness against extreme outliers, Peter J. Huber proposed a smooth piecewise loss in 1964 within robust statistics.
+
+Huber loss is assembled piecewise:
+
+$$
+\rho_\delta(r) = \begin{cases}
+\frac{1}{2}r^2, & |r| \le \delta \\
+\delta |r| - \frac{1}{2}\delta^2, & |r| > \delta
+\end{cases}
+$$
+
+The threshold $\delta > 0$ is a scale boundary. Subtracting $\frac{1}{2}\delta^2$ enforces $C^0$ continuity of function values at $|r| = \delta$. Differentiation yields a continuous piecewise influence:
+
+$$
+\rho'_\delta(r) = \begin{cases}
+r, & |r| \le \delta \\
+\delta \operatorname{sgn}(r), & |r| > \delta
+\end{cases}
+$$
+
+At $r = \delta$, left- and right-hand derivatives both equal $\delta$; the function is $C^1$ on the whole real line.
+
+![Huber loss and its influence function: left, quadratic inside $\lvert r \rvert \le \delta$ and linear outside; right, corresponding $\rho'(r)$ with unit slope in the center and clamps at $\pm\delta$](/img/dl_img/loss-functions/huber-loss-influence.png)
+
+Huber improves optimization dynamics through the two pieces working together:
+
+In the center $|r| \le \delta$, the loss stays quadratic and $\rho'(r) = r$ decays linearly with error. As parameters approach the optimum, smaller errors send weaker gradients, so parameters settle smoothly and the oscillation of absolute error at the stationary point disappears.
+
+In the tails $|r| > \delta$, the loss grows linearly and influence modulus is clamped at $\delta$. No matter how large an outlier residual is, its pull cannot exceed $\delta$, blocking the absolute control extreme samples have under squared loss.
+
+From a modeling view, $\delta$ is a prior on noise scale: deviations below $\delta$ are treated as ordinary Gaussian noise; deviations above $\delta$ as heavy-tailed anomalies. As $\delta \to \infty$, Huber recovers MSE; as $\delta \to 0$, after scale normalization it approaches absolute error.
+
+:::note[Huber's Least Favourable Distribution]
+Construct a density $p(r) \propto \exp(-\rho_\delta(r))$: the center ($|r| \le \delta$) is Gaussian-shaped, the tails ($|r| > \delta$) Laplace-shaped—the “Gaussian center + Laplace tails” likelihood is this density.
+
+It is not an empirical design: Huber (1964) proved that, in a neighborhood of Gaussians contaminated by a symmetric outlier distribution, this density is the least favourable member. Maximum likelihood for it guarantees an upper bound on asymptotic variance for every noise law in the family: minimax robust optimality.
+:::
+
+### Stationary point: Winsorized mean
+
+Substitute the piecewise residual into $\mathbb{E}[\rho'_\delta(a - Y) \mid X=x] = 0$. The stationary point balances the central linear piece against constant truncation on both sides. After rearrangement of probability measures (full algebra in Appendix A), the balance is a self-consistent fixed point:
+
+$$
+a^\star(x) = \mathbb{E}\left[ \operatorname{clip}(Y, a^\star(x) - \delta, a^\star(x) + \delta) \mid X=x \right]
+$$
+
+The equation names the statistic Huber selects: **the optimal prediction $a^\star(x)$ is exactly the Winsorized mean after pulling extreme values of the conditional beyond the threshold back to the boundaries $a \pm \delta$.** Unlike MSE, long-tail samples cannot pull without bound. Unlike a trimmed mean, samples beyond the threshold are not dropped; they are truncated to the boundary.
+
+## Quantile loss: asymmetric slopes
+
+:::info[At a Glance: Quantile Loss (Pinball Loss)]
+- **Definition**: $(1 - \tau) r$ when $r \ge 0$; $-\tau r$ when $r < 0$, with target quantile $\tau \in (0, 1)$. Residual convention remains $r = a - y$: $r \ge 0$ is overestimation, penalty $1 - \tau$ per unit; $r < 0$ is underestimation, penalty $\tau$ per unit.
+- **Optimum**: the conditional $\tau$-quantile $F^{-1}(\tau \mid x)$—the true value does not exceed the prediction with probability $\tau$. At $\tau = 0.5$ this is the median, identical to MAE. On the ten right-skewed samples, $\tau = 0.75$ gives 11.0. Equivalent to maximum likelihood under an asymmetric Laplace distribution (ALD).
+- **Gradient**: constant pulls $\tau$ and $1 - \tau$ on the two sides. At $\tau = 0.9$, each underestimated sample pulls with 0.9 and each overestimated sample with 0.1. The pulls cancel only when there are nine times as many samples below the prediction as above, so the prediction stops at the 90% quantile. $\tau$ does not scale the penalty; it chooses which percentile the prediction occupies.
+- **Scope**: tasks with clearly asymmetric under/over costs—latency alerts, inventory, risk control. One $\tau$ yields one quantile, not a variance. Training several $\tau$ at once can produce crossing quantiles (e.g. 90% below 50%); extra constraints are then required.
+:::
+
+When business cost is asymmetric, fitting only a central representative (mean or median) produces systematic decision error. Pushing the prediction from the center toward a long tail requires breaking symmetric penalties on positive and negative errors.
+
+That requirement yields quantile loss (pinball loss). For target quantile $\tau \in (0, 1)$, with residual $r = a - y$:
+
+$$
+\rho_\tau(r) = \begin{cases}
+(1 - \tau) r, & r \ge 0 \\
+-\tau r, & r < 0
+\end{cases}
+$$
+
+Here $r \ge 0$ is over-prediction ($a$ above $y$), with positive slope $1 - \tau$; $r < 0$ is under-prediction. Residual $r$ is negative and the coefficient $-\tau$ is negative, so $-\tau r$ is always positive, with slope $-\tau$.
+
+### Stationary point: the conditional quantile
+
+Absolute loss, with symmetric unit slopes ($+1$ and $-1$), forces the optimal action to the equal-mass conditional median. The idea of quantile loss: if symmetry is broken and positive and negative deviations receive different constant slopes, how does that asymmetric lever move the optimum from the center to an arbitrary cumulative probability?
+
+Substitute the piecewise-constant derivative into the unified first-order template. Differentiating the residual:
+
+$$
+\rho'_\tau(r) = \begin{cases}
+1 - \tau, & r > 0 \\
+-\tau, & r < 0
+\end{cases}
+$$
+
+The balance equation is $\mathbb{E} \left[ \rho'_\tau(a - Y) \mid X=x \right] = 0$. Because the derivative is constant on each side, the expectation reduces to a probability-weighted sum over overestimate and underestimate regions:
+
+$$
+(1 - \tau) \cdot P(Y < a \mid X=x) - \tau \cdot P(Y > a \mid X=x) = 0
+$$
+
+Rearranged, first-order optimality is a balance of mass and lever arms:
+
+$$
+(1 - \tau) \cdot P(Y \le a \mid X=x) = \tau \cdot P(Y > a \mid X=x)
+$$
+
+For a continuous target, $P(Y > a \mid X=x) = 1 - P(Y \le a \mid X=x)$. Cross terms $-\tau \cdot P(Y \le a \mid X=x)$ cancel, and the location of the optimal action is:
+
+$$
+P(Y \le a^\star \mid X=x) = \tau \implies a^\star(x) = F_{Y \mid X}^{-1}(\tau \mid x)
+$$
+
+The optimum $a^\star(x)$ is exactly the inverse of the conditional CDF at $\tau$ (the conditional quantile).
+
+![Quantile loss and lever balance: left, $\rho_\tau(r)$ for $\tau=0.1,\ 0.5,\ 0.9$, kink at zero residual, slopes $\tau$ and $1-\tau$; center, influence $\rho'_\tau(r)$, jump at $r=0$, $\tau=0.5$ recovering MAE; right, first-order condition as a lever—at $\tau=0.9$, mass $0.9$ on the left with arm $0.1$ balances mass $0.1$ on the right with arm $0.9$, equilibrium at $P(Y \le a^\star)=0.9$](/img/dl_img/loss-functions/quantile-loss-influence.png)
+
+#### Control by $\tau$ and interval estimation
+
+The derivation explains the mechanism: first-order conditions balance probability mass on two lever arms. Quantile loss does not move the kink (always at zero residual); it changes the ratio of derivative arms, $\tau : (1 - \tau)$.
+
+At $\tau = 0.5$, both arms are 0.5, masses are forced equal, and the loss reduces to absolute error and median estimation. If the business must avoid underestimation and sets $\tau = 0.9$, the under- to over-penalty slope ratio is $0.9 : 0.1 = 9 : 1$. Restoring expected balance forces $P(Y \le a) = 0.9$. The model then over-predicts in 90% of cases: a mathematically controlled conservative alert.
+
+Thus $\tau$ does not tune absolute penalty in value space; it assigns, in probability space, the percentile the prediction should occupy.
+
+In a parametric likelihood view, quantile loss is maximum likelihood under an **asymmetric Laplace distribution** (ALD). The density reuses the asymmetric slopes of quantile loss in the exponent: $p(y \mid x) \propto \exp\left(-\frac{\rho_\tau(\mu(x) - y)}{b}\right)$. Negative log-likelihood with fixed scale $b$ reduces to quantile loss. ALD is therefore the standard bridge between nonparametric quantiles and maximum-likelihood inference in Bayesian quantile regression and parametric uncertainty models.
+
+:::note[Asymmetric Laplace Distribution]
+Density $p(y) = \frac{\tau(1-\tau)}{b} \exp\left(-\frac{\rho_\tau(\mu - y)}{b}\right)$, with location $\mu$, scale $b$, and skewness $\tau \in (0, 1)$.
+
+Skewed: mean $\mu + \frac{b(1-2\tau)}{\tau(1-\tau)}$ no longer coincides with median or mode. The key property is $P(Y \le \mu) = \tau$: the mode $\mu$ is itself the $\tau$-quantile.
+
+That is the likelihood-side isomorphism: ALD maximum likelihood places the optimal location at the $\tau$-quantile, matching the first-order stationary point of quantile loss.
+:::
+
+## Heteroscedastic regression: putting uncertainty in the output
+
+:::info[At a Glance: Heteroscedastic Gaussian Likelihood Loss]
+- **Definition**: for each input the model emits mean $\mu(x)$ and variance $\sigma^2(x)$; the loss is $\mathcal{L}(x, y) = \frac{(y - \mu(x))^2}{2\sigma^2(x)} + \frac{1}{2}\log \sigma^2(x)$, the negative log-likelihood of $Y \mid X=x \sim \mathcal{N}(\mu(x), \sigma^2(x))$ (constants dropped).
+- **Optimum**: $\mu^\star(x) = \mathbb{E}[Y \mid X=x]$, ${\sigma^2}^\star(x) = \operatorname{Var}(Y \mid X=x)$. The model reports both a prediction and how uncertain that prediction is at this input.
+- **Gradient**: the residual gradient on $\mu$ is scaled by $\frac{1}{\sigma^2(x)}$. Inputs the model treats as noisy have their error pull reduced: at $\sigma^2 = 4$, the same residual produces $\frac{1}{4}$ of the gradient at $\sigma^2 = 1$. The log term blocks a cheat: without it, reporting $\sigma^2 \to \infty$ would zero the first term; with it, inflating variance itself costs.
+- **Scope**: noise that clearly varies with the input—sensors accurate at low speed and noisy on high-speed vibration; autonomous-driving perception is typical. Mean and variance outputs couple; a poorly initialized variance head can make training unstable. Here $\sigma^2(x)$ varies with a single input; it is not the task-shared $\sigma_i$ in the composition article.
+:::
+
+Every regression method above assumed a point prediction: given $x$, the model emits one scalar as its action. Real data often exhibit **heteroscedasticity**—noise spread is not globally constant but varies with $X$. Sensor error can be tiny at low speed and explode under high-speed vibration.
+
+When the system must perceive predictive uncertainty, the output object must expand from a scalar to parameters of a conditional distribution. Let the model emit two continuous quantities at $x$: conditional mean $\mu(x)$ and local variance $\sigma^2(x)$. Under a conditional Gaussian, negative log-likelihood becomes:
+
+$$
+\mathcal{L}(x, y) = \frac{(y - \mu(x))^2}{2\sigma^2(x)} + \frac{1}{2}\log \sigma^2(x) + C
+$$
+
+with $C = \frac{1}{2}\log(2\pi)$ constant.
+
+Two terms balance each other:
+
+The first is a variance-adaptive weighted squared residual $\frac{(y - \mu(x))^2}{2\sigma^2(x)}$. In a high-noise region, a correctly large $\sigma^2(x)$ attenuates the residual in the denominator and prevents destructive gradients from noisy samples. In a low-variance, precise region, a small $\sigma^2(x)$ amplifies residual weight and forces a tight fit.
+
+The second is the log-variance regularizer $\frac{1}{2}\log \sigma^2(x)$. It blocks a degenerate solution. Without it, a hard-to-fit sample can be neutralized by predicting $\sigma^2(x) \to \infty$, zeroing the first term and destroying predictive power. The log term makes unmotivated expansion of variance itself a penalty, forcing a Bayesian trade-off between “honestly reporting high uncertainty to buy residual tolerance” and “keeping variance low to avoid the log penalty.”
+
+![Heteroscedastic regression: left, data whose noise grows with the input, solid blue $\mu(x)$, light band $\mu(x)\pm\sigma(x)$, spread increasing in $x$; right, NLL versus predicted $\sigma^2$ at fixed residual $r$, minima at $\sigma^2=r^2$—the steep wall $\frac{r^2}{2\sigma^2}$ blocks under-reporting variance, the slow rise $\frac{1}{2}\log\sigma^2$ blocks over-reporting](/img/dl_img/loss-functions/heteroscedastic-nll.png)
+
+Draw a conceptual boundary: $\sigma^2(x)$ in this section is **instance-level uncertainty** produced by a single output head and varying with the sample $x$. The composition article treats homoscedastic uncertainty weights $\sigma_i$ in multi-task learning as **global, cross-task hyperparameters** that balance gradients. The two quantities differ in level and scope.
+
+## Summary
+
+The design of regression losses follows a clear path: symmetric squares for the mean, constant truncation for the median, asymmetric probability leverage for quantiles, and joint estimation of distributional moments in a heteroscedastic model.
+
+That path overturns a common misconception that “regression can only do deterministic point approximation.” Quantile loss maps a point action onto a location of the CDF; heteroscedastic likelihood emits a local continuous density. The essential boundary between regression and classification is therefore not whether the output is a continuous real or a discrete label.
+
+For engineering selection, the continuous regression family analyzed here:
+
+| Loss | Optimal action $a^\star(x)$ | Likelihood assumption | Influence $\rho'(r)$ | Dynamic robustness | Typical tasks |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **MSE** | Conditional mean $\mathbb{E}[Y\mid X=x]$ | Gaussian $\mathcal{N}(\mu, \sigma^2)$ | Unbounded linear $\rho'(r) = r$ | Fragile; outlier gradients dominate | Controlled physical measurements, simulation surrogates, reconstruction scored by squared error |
+| **MAE** | Conditional median $F^{-1}(0.5\mid x)$ | Laplace $\text{Laplace}(\mu, b)$ | Constant sign $\rho'(r) = \operatorname{sgn}(r)$ | Strong; truncates extreme residual leverage | Sensor spikes, dirty labels, long-tailed noise |
+| **Huber** | Winsorized mean | Gaussian center + Laplace tails | Piecewise continuous (linear center, tail cap $\delta$) | Smooth convergence and robustness | Detection box coordinates, high-precision industrial prediction |
+| **Quantile** | Conditional quantile $F^{-1}(\tau\mid x)$ | Asymmetric Laplace (ALD) | Asymmetric constant slopes ($1-\tau$ and $-\tau$) | Bounded at both tails, driven by asymmetric bias | Risk alerts and inventory with strongly asymmetric costs |
+| **Heteroscedastic Gaussian** | Joint $\mu(x)$ and $\sigma^2(x)$ | Instance-wise dynamic Gaussian | Residual scaled by inverse variance, plus log regularizer | Adaptively suppresses gradients in high-variance regions | Autonomous-driving perception, input-dependent noise |
+
+The true theoretical divide is: **does the downstream decision need a full posterior, or only a discrete decision boundary?** When the system must adapt dynamic business thresholds, assess tail risk, or check confidence reliably, a point prediction is not enough; the model must emit a probabilistic statistic.
+
+That leads directly to the next article: in classification, does the loss calibrate the height of a probability distribution, or only draw as wide a separating boundary as possible in feature space? The conflict between cross-entropy and maximum-margin (hinge) loss is developed there.
+
+---
+
+## Appendix A: Huber Winsorized-mean fixed-point equation
+
+This appendix completes the algebra of the Huber first-order self-consistent equation.
+
+Write the action $a$ and residual $r = a - Y$. Huber influence:
+
+$$
+\rho'_\delta(r) = \begin{cases}
+\delta, & r < -\delta \iff Y > a + \delta \\
+a - Y, & |r| \le \delta \iff a - \delta \le Y \le a + \delta \\
+-\delta, & r > \delta \iff Y < a - \delta
+\end{cases}
+$$
+
+Substitute $\rho'_\delta(a - Y)$ into $\mathbb{E}[\rho'_\delta(a - Y) \mid X=x] = 0$ and split the integral into three intervals:
+
+$$
+\int_{-\infty}^{a-\delta} (-\delta) \, \mathrm{d}F(y) + \int_{a-\delta}^{a+\delta} (a - y) \, \mathrm{d}F(y) + \int_{a+\delta}^{\infty} \delta \, \mathrm{d}F(y) = 0
+$$
+
+For brevity, left-tail mass $\alpha = F(a - \delta \mid X=x)$ and right-tail mass $\beta = 1 - F(a + \delta \mid X=x)$. Central probability is $P(a - \delta \le Y \le a + \delta) = 1 - \alpha - \beta$.
+
+Factor the scalar $a$ out of the central integral:
+
+$$
+-\delta \alpha + a(1 - \alpha - \beta) - \int_{a-\delta}^{a+\delta} y \, \mathrm{d}F(y) + \delta \beta = 0
+$$
+
+Separate terms that contain $a$:
+
+$$
+a(1 - \alpha - \beta) = \int_{a-\delta}^{a+\delta} y \, \mathrm{d}F(y) + \delta \alpha - \delta \beta
+$$
+
+Add $a(\alpha + \beta)$ to both sides:
+
+$$
+\begin{aligned}
+a &= \int_{a-\delta}^{a+\delta} y \, \mathrm{d}F(y) + a\alpha + a\beta + \delta \alpha - \delta \beta \\
+  &= \int_{a-\delta}^{a+\delta} y \, \mathrm{d}F(y) + (a + \delta)\beta + (a - \delta)\alpha
+\end{aligned}
+$$
+
+The right-hand side:
+
+1. Extreme right tail $y > a + \delta$, mass $\beta$, values truncated (pulled) to the upper boundary $a + \delta$;
+2. Extreme left tail $y < a - \delta$, mass $\alpha$, values truncated to the lower boundary $a - \delta$;
+3. Interior of the credible interval, original $y$ unchanged.
+
+That is exactly the expectation of the Winsorized variable $Y_{\mathrm{win}} = \operatorname{clip}(Y, a - \delta, a + \delta)$:
+
+$$
+a^\star(x) = \mathbb{E}\left[ \operatorname{clip}(Y, a^\star(x) - \delta, a^\star(x) + \delta) \mid X=x \right]
+$$
+
+QED. Huber's optimum is the Winsorized mean after pulling outliers to the boundary.

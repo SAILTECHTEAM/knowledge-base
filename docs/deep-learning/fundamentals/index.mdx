@@ -15,6 +15,7 @@ This section holds that level. It documents the mechanisms a working engineer ha
 | Series | Scope | Articles |
 | :--- | :--- | :--- |
 | **[Convolutional Neural Networks](./cnn)** | The convolution operator, feature construction, network assembly, and the training pipeline around it | 11 |
+| **[Loss Functions](./loss-functions)** | Losses as selectors of conditional statistics, then as redesigned risk when those assumptions break | 9 |
 
 ## Convolutional Neural Networks
 
@@ -27,6 +28,17 @@ The CNN track covers the full path from a single convolution to a trained classi
 
 :::tip[Reading Order]
 Read the series sequentially. The articles are ordered by dependency: downsampling assumes the convolution operator, efficient blocks assume multi-channel cost accounting, and the training articles assume the network topology discussed in the assembly part.
+:::
+
+## Loss Functions
+
+The loss-function track treats a loss as a decision rule, not as a framework API:
+
+1. **Conditional statistics.** Under i.i.d. pointwise supervision, the loss selects a statistic of $P(Y \mid X=x)$ — mean, median, quantile, or a calibrated posterior.
+2. **Redesigned risk.** When the evaluation metric is not pointwise, the sample pool is skewed, or outputs are sequences, sets, relations, or implicit densities, the series switches to surrogate metrics, reweighting, alignment, contrastive geometry, likelihood bounds, and multi-objective composition.
+
+:::tip[Reading Order]
+Read the [overview](./loss-functions) first. Articles 1–2 stay inside the statistic-selector view; articles 3–9 each break one assumption of that view.
 :::
 
 ## Downstream Tracks

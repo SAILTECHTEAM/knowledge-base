@@ -1,0 +1,283 @@
+---
+sidebar_position: 4
+title: "Geometric Surrogates: From Set Metrics to Continuous Relaxations"
+description: "Soft Dice, boundary losses, and the IoU family: relaxing discrete set metrics into differentiable surrogates."
+---
+
+# Geometric Surrogates: From Set Metrics to Continuous Relaxations
+
+After continuous regression and discrete classification, the next core spatial-geometry tasks in computer vision are of two kinds: semantic and instance segmentation, which take an image and output a per-pixel binary decision on a spatial grid $\hat{Y} \in [0, 1]^{H \times W}$; and object detection, which takes an image and outputs a bounding box parameterized by continuous coordinates $B \in \mathbb{R}^4$.
+
+Both share a property: downstream evaluation cares not about isolated pointwise residuals or whether a single pixel is classified correctly, but about how much the predicted geometric shape overlaps the true target in space.
+
+A beginner’s first reaction is often to treat every mask pixel as an independent binary sample and apply the per-pixel binary cross-entropy of the [classification](./classification) article. Per-pixel classification accuracy and final geometric overlap quality are frequently badly decoupled.
+
+Consider a simple $100 \times 100$ image (10,000 pixels). Suppose a tiny target (for example an early lesion in medical imaging) occupies only 100 true foreground pixels, 1% of the image, and the remaining 9,900 pixels are background.
+
+Compare two constructed prediction masks:
+
+- **Mask A**: every pixel is called background; no foreground is detected. All 100 true target pixels are missed, but all 9,900 background pixels are correct. Per-pixel accuracy is $\frac{9{,}900}{10{,}000} = 99.00\%$. Intersection with the true foreground is 0, so Dice and IoU are both 0.00.
+- **Mask B**: the model finds the target’s approximate location, covers all 100 foreground pixels, but rings 80 extra background pixels at the edge and adds a 30-pixel false-alarm blob far away. Total misclassified pixels: $80 + 30 = 110$. Pixel accuracy is $\frac{10{,}000 - 110}{10{,}000} = 98.90\%$, *lower* than the total-miss mask A. Geometric overlap, however, has Dice $\frac{2 \times 100}{100 + (100 + 80 + 30)} = \frac{200}{310} \approx 0.645$ and IoU $\frac{100}{210} \approx 0.476$.
+
+On pixel accuracy, the mask that finds nothing beats the mask that roughly outlines the lesion. Per-pixel cross-entropy treats each pixel as statistically independent, so correct background mass can hide total collapse of local foreground shape. Geometric tasks care about region connectivity, contours, and overlap ratios.
+
+Pixel-wise cross-entropy and region-wise overlap metrics do not measure the same statistical object. When the core question becomes whether regional geometry matches, and the evaluation metrics (Dice, IoU) are defined by non-differentiable discrete set operations, the paradigm of “choosing a statistic on a conditional distribution” from the first two articles must be left behind in favor of **continuous geometric surrogate losses** that make set metrics differentiable.
+
+Structurally this article advances along two axes: the geometric carrier moves from dense grid masks to continuously parameterized boxes; geometric granularity moves from regional overlap down to contours and connectivity.
+
+## Soft Dice loss: continuous relaxation of a set metric
+
+:::info[At a Glance: Soft Dice Loss]
+- **Definition**: $L_{\mathrm{Dice}} = 1 - \frac{2 \sum_i p_i y_i + \epsilon}{\sum_i p_i + \sum_i y_i + \epsilon}$, where $p_i$ is the predicted foreground probability at pixel $i$ and $y_i \in \{0, 1\}$ is the label. The Dice coefficient $\frac{2|A \cap B|}{|A| + |B|}$ is an overlap rate of two sets and is not differentiable; replacing intersection by $\sum_i p_i y_i$ and area by $\sum_i p_i$ yields a differentiable continuous version. $\epsilon$ prevents a zero denominator when the image has no foreground.
+- **Optimum**: the loss is minimized when prediction and label coincide ($p_i = y_i$). It measures whole-image regional overlap and does not require each $p_i$ to be a calibrated posterior. The opening example shows the difference: an all-background mask has 99% pixel accuracy and Dice 0; a mask that roughly finds the lesion has slightly lower accuracy and Dice about 0.65.
+- **Gradient**: as long as background $p_i \approx 0$, those pixels barely accumulate in the denominator, so a sea of background cannot dilute the foreground signal by sample-count advantage. For a single pixel, backpropagated gradient magnitude is inversely proportional to the global volume $V = \sum_i (p_i + y_i) + \epsilon$. When one image contains instances of very different size, because pixels inside an instance accumulate in the same direction, total instance gradient scales roughly linearly with physical area, so tiny lesions can still be suppressed by large organs.
+- **Use and limits**: highly unbalanced segmentation with tiny foreground (e.g. medical lesions). For extremely small targets, microscopic gradients are amplified and early training can jitter; outputs lack reliable calibration. In practice Soft Dice is often combined with weighted per-pixel cross-entropy to pair geometric overlap with pointwise stability; Generalized Dice Loss (GDL) is used when multi-instance sizes are highly unbalanced.
+:::
+
+In discrete set theory, overlap of regions $A$ and $B$ is usually the Sørensen–Dice coefficient:
+
+$$
+\mathrm{Dice}(A, B) = \frac{2 |A \cap B|}{|A| + |B|}
+$$
+
+$|A|$ and $|B|$ are cardinalities (foreground pixel counts in digital images); the numerator is intersection, the denominator the sum of areas. The index lies in $[0, 1]$: 0 for no overlap, 1 for identity.
+
+Discrete set operations depend on hard binary thresholds; derivatives are almost everywhere zero and cannot enter backpropagation. A differentiable surrogate must relax binary indicators to a continuous probability field.
+
+Let the network’s foreground posterior at pixel $i$ be $p_i \in [0, 1]$ and the ground-truth label a binary scalar $y_i \in \{0, 1\}$. Replacing discrete intersection by a continuous inner product and set cardinality by the $L_1$ length of a vector relaxes Dice to **Soft Dice loss** on a continuous probability field:
+
+$$
+L_{\mathrm{Dice}} = 1 - \frac{2 \sum_{i} p_i y_i + \epsilon}{\sum_{i} p_i + \sum_{i} y_i + \epsilon}
+$$
+
+The smoother $\epsilon > 0$ (typically $10^{-5}$ or 1.0 in practice) has two roles: numerically, it prevents division by zero when the image has no foreground ($\sum_i y_i = 0$ and $\sum_i p_i \to 0$); analytically, it smooths the empty-mask boundary.
+
+The physical roles of numerator and denominator:
+
+- **Numerator** $2 \sum_i p_i y_i$ is a weighted intersection. Because $y_i$ is a binary mask, the term accumulates predicted confidence $p_i$ only on true foreground pixels, measuring total foreground signal captured inside the true target.
+- **Denominator** $\sum_i p_i + \sum_i y_i$ is a continuous total area: predicted foreground probability mass over the whole image plus true foreground pixel count.
+
+Soft Dice became standard in extremely unbalanced domains such as medical segmentation because of this denominator: no matter how large the background, background pixels that are not falsely predicted as foreground ($p_i \approx 0$) barely accumulate. Attention is confined to the local union of true foreground and false-alarm predictions, structurally escaping dilution of the optimization direction by global background mass.
+
+## Comparison: Soft Dice versus per-pixel cross-entropy
+
+The locally union-dominated denominator places Soft Dice and the per-pixel binary cross-entropy (BCE) of the [classification](./classification) article on different optimization routes. In practice they are often mixed, but their mathematical targets and backpropagation dynamics differ in essence.
+
+Per-pixel cross-entropy targets **distributional probability calibration**: at every isolated coordinate $i$ it requires the scalar $p_i$ to approach the true posterior $P(Y_i = 1 \mid X)$. The local residual at pixel $i$ depends only on that pixel’s own error:
+
+$$
+\frac{\partial L_{\mathrm{BCE}}}{\partial z_i} = p_i - y_i
+$$
+
+The gradient is independent of other pixels’ confidences. Global loss is a simple arithmetic mean of all residuals, so if background pixels dominate, even complete misses of every foreground pixel, after dilution by total pixel count $N$, contribute negligibly to the parameter gradient.
+
+Soft Dice abandons calibration of single-point confidence; its target is a **surrogate of macroscopic geometric overlap**. On the computation graph, Soft Dice gradients must broadcast through the global denominator $V = \sum_i p_i + \sum_i y_i + \epsilon$ formed by summing foreground probabilities. A change in any local pixel’s confidence therefore affects gradient magnitudes everywhere:
+
+- A local false alarm in otherwise clean background not only increases its own error but enlarges $V$, lowering the effective Dice score attributable to the true target.
+- As long as background $p_i \approx 0$, correctly classified background does not settle in the denominator and does not dilute the foreground update by the $1/N$ average of cross-entropy.
+
+The binding to global geometry has a cost: the Dice optimum does not guarantee unbiased posterior semantics for $p_i$; outputs tend toward polarized extreme confidences. More importantly, after introducing the global sum $V$, the drive from pixel error to gradient is tightly coupled to the absolute size of the target.
+
+## Two scale effects: single-pixel sensitivity and instance aggregation
+
+Because Soft Dice escapes averaging dilution by total pixel count $N$, it is often said to be “friendlier to small targets.” Rigorous derivation shows two different faces: at the single-pixel micro level it is more sensitive to small scale; at multi-instance macro aggregation, large instances dominate.
+
+### Scale sensitivity: effect of target size on single-pixel gradients
+
+To see how local error drives parameter updates, take the first partial of Soft Dice with respect to predicted probability $p_j$ at an arbitrary pixel $j$.
+
+Let $U = 2 \sum_i p_i y_i + \epsilon$ and $V = \sum_i p_i + \sum_i y_i + \epsilon$. Then $L_{\mathrm{Dice}} = 1 - \frac{U}{V}$.
+
+By the quotient rule,
+
+$$
+\frac{\partial L_{\mathrm{Dice}}}{\partial p_j} = - \frac{\frac{\partial U}{\partial p_j} V - U \frac{\partial V}{\partial p_j}}{V^2}
+$$
+
+Partial derivatives of numerator and denominator:
+
+$$
+\frac{\partial U}{\partial p_j} = 2 y_j, \qquad \frac{\partial V}{\partial p_j} = 1
+$$
+
+Substitution yields
+
+$$
+\frac{\partial L_{\mathrm{Dice}}}{\partial p_j} = - \frac{2 y_j V - U}{V^2} = - \frac{2 y_j - \frac{U}{V}}{V}
+$$
+
+Noting $\frac{U}{V} = 1 - L_{\mathrm{Dice}} = \mathrm{Dice}$, this simplifies to
+
+$$
+\frac{\partial L_{\mathrm{Dice}}}{\partial p_j} = - \frac{2 y_j - \mathrm{Dice}}{V}
+$$
+
+The denominator $V = \sum_i p_i + \sum_i y_i + \epsilon$ is the sum of predicted and true mass of the effective foreground.
+
+This derivative is the core micro-level law: **a single pixel’s sensitivity to predicted probability is strictly inversely proportional to the overall effective-foreground scale $V$**.
+
+For a large target (e.g. $V = 10{,}000$), the huge denominator divides a single-pixel residual by $10^4$; local error barely moves parameters. For a tiny target (early lesion, $V = 50$), the same residual is amplified hundreds of times.
+
+By contrast, for per-pixel cross-entropy
+
+$$
+\frac{\partial L_{\mathrm{BCE}}}{\partial p_j} = \frac{p_j - y_j}{N \cdot p_j(1 - p_j)}
+$$
+
+the global factor in the denominator is the fixed total pixel count $N$. Whether the object has 20 pixels or 1,000, a single-pixel mistake always contributes at scale $\frac{1}{N}$; the loss is blind to geometric size.
+
+The table compares the same absolute spatial error (10 missed foreground pixels) on targets of different size, for Dice versus whole-image BCE ($N = 10{,}000$, missed pixels predicted at $p \approx 0.1$, no background false alarms):
+
+| Target type | True area $\vert Y \vert$ | Ideal predicted area | Predicted area after misses | Actual intersection | Final Dice | Dice drop | Whole-image BCE increment $\Delta L_{\mathrm{BCE}}$ |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Small** | 20 px | 20 | 10 | 10 | $\frac{2 \times 10}{20 + 10} \approx 0.6667$ | **drop 0.3333** | $\approx \frac{10 \times (-\ln 0.1)}{10{,}000} \approx 0.0023$ |
+| **Large** | 1000 px | 1000 | 990 | 990 | $\frac{2 \times 990}{1000 + 990} \approx 0.9950$ | **drop 0.0050** | $\approx \frac{10 \times (-\ln 0.1)}{10{,}000} \approx 0.0023$ |
+
+The split is clear: under cross-entropy, missing 10 pixels always increments loss by 0.0023, spread uniformly over $N$ pixels; under Dice, the same absolute mistake inflicts more than 33% penalty on the small target and only 0.5% fluctuation on the large one.
+
+This inverse law explains why Soft Dice is often combined with weighted cross-entropy: Dice injects strong gradients into tiny foreground via inverse-denominator modulation, while cross-entropy supplies a stable global scale that damps Dice’s violent fluctuations on extremely small targets.
+
+### Multi-target scenes: gradient competition among sizes
+
+When the view moves from a single target to multiple instances, the other face of Dice appears: **small-instance gradient contributions are easily drowned by large instances** of the same class.
+
+Let the image contain independent same-class connected components $\Omega_1, \Omega_2, \dots, \Omega_K$. Consider the **instance-level total gradient contribution** of instance $\Omega_k$ with true pixel area $|A_k|$.
+
+Parameter updates depend on derivatives with respect to pre-activation logits $z_j$:
+
+$$
+\frac{\partial L_{\mathrm{Dice}}}{\partial z_j} = \frac{\partial L_{\mathrm{Dice}}}{\partial p_j} \cdot \frac{\partial p_j}{\partial z_j} = - \frac{2 y_j - \mathrm{Dice}}{V} \cdot p_j(1 - p_j)
+$$
+
+Inside an instance all true labels are foreground ($y_j = 1$). While the instance is not perfectly recalled, $2 - \mathrm{Dice} > 0$ is a same-sign constant. If pixels in the instance have a representative mean predicted probability $\bar{p}_k$, derivatives inside the instance share a sign. Aggregating gradient magnitudes:
+
+$$
+G_k \triangleq \sum_{j \in \Omega_k} \left| \frac{\partial L_{\mathrm{Dice}}}{\partial z_j} \right| \approx \frac{2 - \mathrm{Dice}}{V} \cdot \bar{p}_k(1 - \bar{p}_k) \cdot |A_k|
+$$
+
+The global denominator $V = \sum_{i=1}^N (p_i + y_i) + \epsilon$ is a single scalar over all instances and background, the same for every instance. If two instance types are in similar unconverged states ($\bar{p}_k(1 - \bar{p}_k)$ of the same order):
+
+- At the single-pixel micro level, each pixel’s gradient is scaled by $V$;
+- At the **instance macro level**, because all pixels in the connected component contribute same-sign gradients, the sum multiplies by the instance’s own pixel count $|A_k|$;
+- The instance’s share of the global parameter update $G_k$ is **roughly linear in its physical area $|A_k|$**.
+
+If the image contains a 1000-pixel organ and a 10-pixel nascent lesion, even a severe miss on the lesion versus a 1% edge wobble on the organ still leaves the organ’s total gradient tens to hundreds of times larger. The small instance’s weak correction is easily masked on the way back to deep parameters.
+
+This mechanism explains why Sudre et al. (2017) proposed **Generalized Dice Loss (GDL)**: to cancel linear domination by $|A_k|$ in the sum, GDL explicitly weights each region or class by the inverse squared area $w_k = \frac{1}{|A_k|^2}$.
+
+## Boundary and topology losses: contour accuracy and connectivity
+
+:::info[At a Glance: Boundary Distance Fields and Topology Surrogates (Boundary Loss / clDice)]
+- **Definition**: Boundary loss is $\int_{\Omega} \Phi_{\mathrm{gt}}(x)\, p(x)\, \mathrm{d}x$. $\Phi_{\mathrm{gt}}$ is a signed distance map from the true mask: negative inside the target, positive outside, absolute value equal to distance to the nearest contour. Skeleton losses such as clDice first extract the centerline (skeleton) of thin structures such as vessels or roads, then require the prediction to cover that centerline.
+- **Optimum**: Boundary loss encourages foreground only where $\Phi < 0$, i.e. inside the true target; at optimum the predicted region coincides with the true region and contours align. Skeleton losses are optimal when the true centerline is fully covered with no breaks.
+- **Design rationale**: Soft Dice scores by area integrals and is insensitive to two kinds of geometric detail. First, burrs on solid-object contours: thousands of interior pixels already match, so a few edge pixels barely move the area ratio. Second, breaks in thin connected structures: a vessel thousands of pixels long that is severed over a few pixels still has overlap above 99%, but anatomically and graph-theoretically connectivity is lost. The distance map makes error cost grow linearly with distance from the contour, so far-away false alarms are penalized more; skeleton losses turn “is it connected?” into centerline coverage so break locations receive concentrated corrective gradients.
+- **Use and limits**: anatomy that demands tight contours, and thin connected structures (vessels, nerve fibers, road networks). Distance maps and skeletonization need extra preprocessing or morphology and add compute. Usually combined with Dice or cross-entropy as higher-order geometric constraints.
+:::
+
+Although Soft Dice supplies a differentiable surrogate for whole-region overlap, it is still a coarse integral of global area. For fine geometry on mask carriers, **macroscopic area overlap is not equivalent to precise contour fit or spatial topological connectivity**. That limit produces two higher-order geometric tools on masks.
+
+### Contour accuracy: distance transforms
+
+Area-based losses have heavy integral weight in the interior. For a bulky solid organ, thousands of perfectly matching core pixels contribute huge overlap, so the loss often “tolerates” a few pixels of contour burr, jag, or local over-expansion at the outer edge.
+
+To force attention to sub-pixel contours, researchers introduced **contour distance-field losses** (e.g. Boundary Loss). Euclidean distance transform produces a signed distance map $\Phi$: negative inside the target, positive outside, absolute value equal to physical distance to the nearest contour.
+
+Dot-product integration of the continuous predicted probability field with the distance map gives
+
+$$
+L_{\mathrm{Boundary}} = \int_{\Omega} \Phi_{\mathrm{gt}}(x) \, p(x) \, \mathrm{d}x
+$$
+
+A false alarm deep in background far from the true contour receives a large positive weight from $\Phi$ and a strong penalty. The distance field translates discrete edge matching, which is insensitive to contour error, into a smooth per-point spatial force field over the image.
+
+### Connectivity: topological constraints
+
+For thin connected structures (cerebral angiograms, retinal vessel nets, road networks), area-integral surrogates face another challenge: **insensitivity to topology**.
+
+For a vessel branch thousands of pixels long and only $1 \sim 2$ pixels wide, a break of a few pixels in the middle still yields overlap above 99% under Soft Dice or per-pixel cross-entropy, so the loss value is tiny. Anatomically and in graph function, that break severs the entire downstream vessel — topological collapse.
+
+Such breaks cannot be fixed by simple per-point weights or global area integrals. One route uses **persistent homology** from computational topology, introducing Betti numbers as differentiable higher-order constraints. Another builds skeleton-connectivity losses (Skeleton Recall Loss, clDice): morphologically extract and softly relax the true skeleton, then compute a soft recall of that skeleton under the prediction, turning “is the thin branch open?” into a backpropagatable gradient.
+
+## The IoU loss family (GIoU / DIoU / CIoU): geometric surrogates for box regression
+
+:::info[At a Glance: Bounding-Box Geometric Losses (IoU / GIoU / DIoU / CIoU)]
+- **Definition**: base form $L_{\mathrm{IoU}} = 1 - \frac{|A \cap B|}{|A \cup B|}$, where $A$ and $B$ are predicted and true boxes whose areas are computed from four coordinate parameters, so the loss differentiates with respect to coordinates. Each later variant adds a term: GIoU adds the empty fraction of the enclosing box; DIoU adds normalized center distance; CIoU adds aspect-ratio consistency.
+- **Optimum**: all four are minimized when predicted and true boxes coincide. They differ not in the endpoint but in whether they supply a correct moving gradient far from that endpoint or in degenerate spatial configurations.
+- **Design rationale**: each term patches a geometric failure of the previous generation. When boxes do not intersect, IoU is identically 0, translating the prediction leaves the loss constant, and gradients vanish. GIoU penalizes empty area $\frac{|C \setminus (A \cup B)|}{|C|}$ in the smallest enclosing rectangle $C$; as boxes approach, empty area shrinks and a displacement direction appears. When one box contains the other, $C$ degenerates to the larger box and GIoU’s penalty stays constant as the inner box moves; DIoU explicitly penalizes center distance and still drives center alignment. CIoU further requires matching aspect ratios.
+- **Use and limits**: standard for bounding-box coordinate regression in detection. Ratio design gives scale invariance: equal relative offsets of large and small boxes receive equal penalty, far better than isolated L1/L2 on coordinates. Oriented boxes (OBB) need polygon intersection or Gaussian approximations designed separately.
+:::
+
+**Leaving dense grid masks, the setting enters a geometry parameterized by continuous coordinates.** In 2D and 3D detection the carrier changes from pixel masks on a grid to a bounding box $B = [x, y, w, h] \in \mathbb{R}^4$.
+
+The system outputs continuous geometric coordinates of candidate boxes. Applying isolated L1 / Smooth L1 on coordinates as in [regression](./regression) splits spatial cooperation among the four coordinates and is extremely sensitive to physical scale (a 10-pixel shift of a large box is a different relative deformation from a 10-pixel shift of a small box).
+
+For two quadrilateral boxes $A$ and $B$ determined by continuous coordinates, intersection-over-union is
+
+$$
+\mathrm{IoU}(A, B) = \frac{|A \cap B|}{|A \cup B|}
+$$
+
+Intersection and union areas are continuous piecewise functions of the four coordinates, so IoU can enter backpropagation. Using $L_{\mathrm{IoU}} = 1 - \mathrm{IoU}$ as the objective opened geometric box regression. In real space, however, IoU suffers severe geometric degeneracy under separation and relative configuration. Box geometric losses then followed a clear fail-and-patch chain:
+
+| Loss | Core formula / key change | Predecessor geometric defect addressed |
+| :--- | :--- | :--- |
+| **IoU Loss** | $1 - \frac{\vert A \cap B \vert}{\vert A \cup B \vert}$ | Original geometric overlap; when boxes do not overlap, intersection is identically zero and gradients vanish |
+| **GIoU Loss** | Smallest enclosing box $C$; penalize unused closure area | Removes the zero-gradient plain of separated boxes; supplies an approaching displacement gradient with no intersection |
+| **DIoU Loss** | Normalized Euclidean center distance $\frac{\rho^2}{c^2}$ | Fixes GIoU’s dullness to relative center offset under containment and coaxial configurations |
+| **CIoU Loss** | Aspect-ratio consistency $\alpha v$ | Previous generations measured only position and area, with no constraint on box aspect geometry |
+
+Each variant was born from failure of the previous loss in a specific spatial configuration.
+
+### Defect of raw IoU: vanishing gradients with no overlap
+
+When predicted box $A$ and true box $B$ are disjoint, $|A \cap B| = 0$, so $\mathrm{IoU}(A, B) = 0$ and the loss is the constant 1. First derivatives with respect to box coordinates are identically zero; backpropagation cannot tell which spatial direction would shorten the distance to the true box.
+
+### GIoU (Generalized IoU): closure / convex-hull penalty
+
+To remove the zero-gradient plain of separated boxes, Rezatofighi et al. introduced the smallest enclosing rectangle (convex closure) $C$ that covers both boxes:
+
+$$
+L_{\mathrm{GIoU}} = 1 - \mathrm{IoU} + \frac{|C \setminus (A \cup B)|}{|C|}
+$$
+
+The new penalty measures unused space in $C$. When boxes are infinitely far, that unused fraction approaches 1 and $L_{\mathrm{GIoU}} \to 2$; when boxes approach, volume of $C$ shrinks, supplying a continuous first-order gradient that pulls the boxes together even with no intersection.
+
+GIoU still degenerates: when one box contains the other, or the boxes are coaxial and flush horizontally or vertically, area of $C$ equals the outer box. As long as containment holds, translating the inner box leaves $|C \setminus (A \cup B)|$ constant, so GIoU cannot sense relative center offset inside.
+
+### DIoU (Distance IoU): explicit Euclidean center distance
+
+To speed center alignment under overlap and containment, Zheng et al. proposed DIoU, inserting Euclidean distance between geometric centers:
+
+$$
+L_{\mathrm{DIoU}} = 1 - \mathrm{IoU} + \frac{\rho^2(b, b^{\mathrm{gt}})}{c^2}
+$$
+
+Here $b$ and $b^{\mathrm{gt}}$ are predicted and true centers, $\rho(\cdot)$ is Euclidean distance, and $c$ is the diagonal of the smallest enclosing rectangle.
+
+The term is dimensionless via the diagonal and treats “shrink center offset” as an independent penalty. Under overlap or containment, even if IoU is sluggish, as long as centers do not coincide the term still supplies a clear alignment torque.
+
+### CIoU (Complete IoU): aspect-ratio constraint
+
+DIoU solved center location but ignored consistency of aspect ratio. CIoU adds the aspect-ratio term $\alpha v$:
+
+$$
+v = \frac{4}{\pi^2} \left( \arctan \frac{w^{\mathrm{gt}}}{h^{\mathrm{gt}}} - \arctan \frac{w}{h} \right)^2
+$$
+
+The trade-off $\alpha = \frac{v}{(1 - \mathrm{IoU}) + v}$ lowers aspect-ratio weight when overlap is low (prioritize overlap alignment) and raises fine geometric correction when overlap is high.
+
+Each upgrade of a geometric surrogate introduces a differentiable geometric measure against a gradient blind spot of the old metric in some degenerate configuration (zero overlap, containment, mismatched proportions), so the optimization surface keeps continuous guidance over the whole space.
+
+## Summary and leftover problem: foreground–background imbalance
+
+From conditional statistics to geometric surrogates, the role of the loss function undergoes a first major shift: when the evaluation criterion is no longer a local mean, median, or calibrated probability, but spatial shape, overlap, and contour, the loss must act as a surrogate that rewrites non-differentiable discrete geometric evaluation into a smooth continuous surface.
+
+Whether Soft Dice and Boundary Loss on mask grids or CIoU in continuous space, these surrogates solve **differentiability and scale invariance of a single geometric object’s own shape**.
+
+Making geometry differentiable does not balance the whole training system. In high-dimensional detection and segmentation pipelines a more lethal structural imbalance remains: **orders-of-magnitude gaps among samples and background domination**.
+
+In detection, locating objects typically requires tens to hundreds of thousands of dense anchors on the feature map. Positive samples that actually overlap a foreground object often number only tens; positive–negative ratios easily reach $1 : 1000$ or worse. An elegant CIoU can be computed per box, but geometric loss acts only on the regression branch of assigned positives. On the classification branch, hundreds of thousands of trivially easy background samples, even with tiny individual gradients, can drown the few positives by absolute aggregated magnitude.
+
+[Section 4 of the classification article](./classification) already showed one response — Focal Loss suppresses easy samples by confidence-adaptive modulation. Focal Loss addresses only the single dimension of **optimization difficulty**. In complex vision systems, imbalance also intertwines class prior frequencies, decay of effective information, and highly unequal decision costs of errors.
+
+That multi-factor domination across priors, difficulty, and cost cannot be resolved by improving a single object’s geometric formula. The series continues in [reweighting](./reweighting), on how losses reclaim control of optimization by reshaping each sample’s weight and voice in the optimizer.

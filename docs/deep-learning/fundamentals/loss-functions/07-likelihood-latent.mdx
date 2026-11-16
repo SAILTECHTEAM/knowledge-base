@@ -1,0 +1,330 @@
+---
+sidebar_position: 8
+title: "Likelihood and Latent Variables: Explicit Densities and the ELBO"
+description: "Negative log-likelihood and the VAE ELBO: explicit-density paths when the marginal likelihood is intractable."
+---
+
+# Likelihood and Latent Variables: Explicit Densities and the ELBO
+
+Beyond single-sample classification, structured alignment, and open-set metric retrieval, many systems face **density estimation and unsupervised generation**: inputs are unlabeled high-dimensional samples $x \in \mathbb{R}^D$ (natural images, audio, or text) with no external label or retrieval target. The task is to model the data-generating distribution $p_{\mathrm{data}}(x)$ and to sample new points that obey it.
+
+Every loss in the first six articles—pointwise regression, per-pixel classification, structured path folding, or relative distances in embedding space—**judges or measures a given input**: a discrete label, a scalar, or whether two faces share identity.
+
+Two tasks that appear to use the same data have opposite mathematics:
+
+- **Task 1: discriminative classification.** For a handwritten digit, fit the conditional $P(Y = 8 \mid X = x)$. The discriminator need not understand the pixel manifold of “8”; a local decision surface that separates “8” from “3” or “0” is enough.
+- **Task 2: generative modeling.** On the same training set, with no external cue, sample previously unseen digits “8” that follow human writing, with continuous strokes and natural variation.
+
+In task 2, discrete labels recede. **The goal is no longer a posterior given an input, but a global description of $p_{\mathrm{data}}(x)$ on the high-dimensional input space.**
+
+The two ends of the loss are no longer a prediction and a label; they are **alignment of two high-dimensional measures**, $p_{\mathrm{data}}(x)$ and a parameterized $p_\theta(x)$.
+
+This article follows how a parameterized model distribution can fit the data distribution. If an analytic density can be written, maximum likelihood is the shortest path (section 7.1). High-dimensional perceptual data typically concentrate on a low-dimensional manifold, so an analytic density that is both expressive and computable is hard; low-dimensional continuous latents are introduced, and the marginal likelihood integral becomes intractable (section 7.2). The variational autoencoder (VAE) builds the evidence lower bound (ELBO) by variational inference and uses the reparameterization trick for end-to-end training (section 7.3). Section 7.4 summarizes the algebraic costs of explicit-density families and points to the implicit comparison path of article 8.
+
+## Explicit density estimation: maximum likelihood when the density is analytic
+
+:::info[At a Glance]
+- **Definition.** $L_{\mathrm{NLL}}(\theta) = -\frac{1}{N} \sum_{i=1}^N \log p_\theta(x_i)$, where $x_i$ is a whole image or sequence and $p_\theta(x)$ is the model density. Unlike earlier articles there is no label; the model describes the distribution of $x$ itself. The density must be evaluable and strictly normalized on the whole space.
+- **Optimum.** $p_\theta = p_{\mathrm{data}}$. Minimizing NLL is equivalent to minimizing $D_{\mathrm{KL}}(p_{\mathrm{data}} \parallel p_\theta)$. The mathematics is the same as the cross-entropy of article 2; the object changes from a label distribution given the input to the joint distribution of the data itself.
+- **Where the likelihood path lands.** Autoregressive models (PixelCNN, autoregressive Transformers) factor the joint by the chain rule. Normalizing flows (RealNVP) use the change-of-variables formula through invertible bijections to compute the density exactly.
+- **Cost.** Autoregressive sampling is serial (element by element). Flows require a strictly bijective network with an easy Jacobian determinant, which constrains architecture. Continuous latents cannot use this route directly.
+:::
+
+To fit $p_\theta(x)$ to $p_{\mathrm{data}}(x)$, the natural statistical criterion is to minimize Kullback–Leibler divergence:
+
+$$
+\arg\min_\theta D_{\mathrm{KL}}\big(p_{\mathrm{data}}(x) \parallel p_\theta(x)\big) = \arg\min_\theta \int p_{\mathrm{data}}(x) \log \frac{p_{\mathrm{data}}(x)}{p_\theta(x)} \, \mathrm{d}x
+$$
+
+Expanding the log ratio and dropping the data entropy $\int p_{\mathrm{data}}(x) \log p_{\mathrm{data}}(x) \, \mathrm{d}x$, which does not depend on $\theta$, is equivalent to **maximizing expected log-likelihood under the model**:
+
+$$
+\theta^\star = \arg\max_\theta \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \log p_\theta(x) \right]
+$$
+
+On a finite sample $\{x_1, \dots, x_N\}$, empirical risk is negative log-likelihood (NLL):
+
+$$
+L_{\mathrm{NLL}}(\theta) = -\frac{1}{N} \sum_{i=1}^N \log p_\theta(x_i)
+$$
+
+The formula matches the Gaussian NLL of article 1, but the object is different: article 1 models a conditional $p(y \mid x)$ (scalar noise given $x$); here the likelihood acts on the observation $x$ itself—the joint density of the high-dimensional data space.
+
+If $p_\theta(x)$ can be written and evaluated, optimizing NLL is the cleanest theoretical path. Two families succeed:
+
+1. **Autoregressive models** (PixelCNN, WaveNet, Transformer language models). The chain rule factors the joint into one-dimensional conditionals:
+
+   $$
+   p_\theta(x) = \prod_{i=1}^D p_\theta(x_i \mid x_{<i})
+   $$
+
+   Each $p_\theta(x_i \mid x_{<i})$ is a simple low-dimensional or discrete distribution; log-likelihood is a sum of per-step cross-entropies. Training with teacher forcing computes all steps in parallel. Inference must sample serially by causal dependence, so throughput on high-resolution data is low.
+
+2. **Normalizing flows** (RealNVP, Glow). The multivariate change-of-variables formula maps a simple base (isotropic Gaussian $z \sim p_Z(z)$) through invertible bijections $x = f_\theta(z)$. Exact log-likelihood:
+
+   $$
+   \log p_X(x) = \log p_Z\big(f_\theta^{-1}(x)\big) + \log \left| \det \frac{\partial f_\theta^{-1}(x)}{\partial x} \right|
+   $$
+
+   Exact likelihood and one-shot parallel sampling are both available. The cost is architectural: $f_\theta$ must be invertible everywhere, and the Jacobian determinant must have special structure (diagonal or triangular) for polynomial-time evaluation, which restricts feature-extraction topology.
+
+## Latent variables: motive and the marginal integral
+
+Autoregressive models buy an explicit density with serial generation; flows buy it with invertibility. If the generator may be an arbitrary deep network (convolutions or fully connected layers), can an explicit analytic $p_\theta(x)$ still be written for continuous perceptual data?
+
+No. A $256 \times 256$ color image has $D = 3 \times 256 \times 256 \approx 1.9 \times 10^5$ dimensions. Natural images are not uniform in $\mathbb{R}^D$; they concentrate on a low-dimensional nonlinear manifold. An unnormalized energy $E_\theta(x)$ yields a partition function $\int \exp(-E_\theta(x)) \, \mathrm{d}x$ that is a $200{,}000$-dimensional integral. Automatically normalized function families struggle with such manifold distortion and multimodality.
+
+Statistical physics and machine learning therefore introduce a **continuous latent** $z \in \mathbb{R}^d$ with $d \ll D$: the observation $x$ is generated from an unconstrained latent on a low-dimensional manifold through a deep nonlinear generator.
+
+```mermaid
+flowchart LR
+    Z["Low-dimensional latent<br/>z ~ N(0, I)<br/>dense low-dim manifold"] --> G["Deep generator g_θ(z)"]
+    G --> X["High-dimensional observation<br/>x ~ p_θ(x∣z)<br/>complex high-dim image"]
+```
+
+The latent prior $p(z)$ is a simple parameter-free distribution, typically isotropic $\mathcal{N}(0, \mathbf{I})$. The generator parameterizes $p_\theta(x \mid z)$, e.g. a Gaussian $\mathcal{N}(x; g_\theta(z), \sigma^2 \mathbf{I})$ with network mean.
+
+The marginal of the observation is an integral over all latent configurations:
+
+$$
+p_\theta(x) = \int p_\theta(x \mid z) \, p(z) \, \mathrm{d}z
+$$
+
+A methodological swap: **latents do not make density evaluation easier; they make it harder. The algebraic cost is that the marginal density ceases to be a closed form and becomes a high-dimensional integral; the gain is that the generator may be any deep nonlinear network.**
+
+The cost is heavy. Because $g_\theta(z)$ is highly nonlinear, $\int p_\theta(x \mid z) p(z) \, \mathrm{d}z$ has no closed form. Monte Carlo is high-variance even at tens of latent dimensions: for a given $x$, almost all random $z$ assign near-zero probability. The posterior $p_\theta(z \mid x) = \frac{p_\theta(x \mid z) p(z)}{p_\theta(x)}$ has the same intractable marginal in the denominator.
+
+The true marginal $p_\theta(x)$ is **intractable**. NLL cannot be written, and exact gradients w.r.t. $\theta$ cannot be computed.
+
+## VAE and the ELBO: from variational inference to a differentiable implementation
+
+:::info[At a Glance]
+- **Definition.** $L_{\mathrm{VAE}}(\theta, \phi; x) = -\mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)] + D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$. Encoder $q_\phi(z \mid x)$ maps image $x$ to a Gaussian on low-dimensional $z$; decoder $p_\theta(x \mid z)$ reconstructs; prior $p(z) = \mathcal{N}(0, \mathbf{I})$. The first term is reconstruction error; the second measures how far the encoder distribution departs from the prior.
+- **Optimum and tightness.** The loss is $-\mathrm{ELBO}$. The identity $\log p_\theta(x) = \mathrm{ELBO}(\theta, \phi; x) + D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p_\theta(z \mid x))$ holds. Optimizing $\phi$ tightens the bound by shrinking posterior approximation error; optimizing $\theta$ raises the bound. Equality holds iff $q_\phi = p_\theta(z \mid x)$.
+- **Design.** The latent marginal cannot be computed; ELBO turns it into a bound built from encoder, decoder, and an analytic prior. Reconstruction forces the encoder to keep sample information; the KL term pulls encodings toward the origin and into overlap, removing undefined holes so that prior samples decode to valid points.
+- **Differentiable sampling.** The expectation is over a $\phi$-dependent variational distribution; raw sampling is not differentiable. Reparameterization $z = \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}$ with $\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$ peels randomness into exogenous noise so gradients reach the encoder.
+- **Limits.** Under a Gaussian emission, reconstruction is MSE and tends to the conditional mean (blurry samples). A strong decoder can cause posterior collapse (KL $\to 0$). A Gaussian variational family often cannot match a complex true posterior, so the bound gap does not close.
+:::
+
+When the marginal is intractable, the variational autoencoder (VAE; Kingma & Welling, 2013) uses **variational inference**: the true posterior $p_\theta(z \mid x)$ cannot be computed, so a learnable family $q_\phi(z \mid x)$ (the encoder) approximates it.
+
+### Derivation and tightness of the ELBO
+
+The algebraic goal is: **inside the intractable $\log p_\theta(x)$, isolate a nonnegative term that measures variational error, and peel off a computable lower bound built only from known networks and the prior.**
+
+Because $\int q_\phi(z \mid x) \, \mathrm{d}z = 1$, the constant $\log p_\theta(x)$ is an expectation under $q$:
+
+$$
+\log p_\theta(x) = \int q_\phi(z \mid x) \log p_\theta(x) \, \mathrm{d}z
+$$
+
+Use $p_\theta(x) = \frac{p_\theta(x, z)}{p_\theta(z \mid x)}$ and multiply and divide by $q_\phi(z \mid x)$ inside the log:
+
+$$
+\begin{aligned}
+\log p_\theta(x) &= \int q_\phi(z \mid x) \log \left( \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \cdot \frac{q_\phi(z \mid x)}{p_\theta(z \mid x)} \right) \, \mathrm{d}z \\
+&= \int q_\phi(z \mid x) \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \, \mathrm{d}z + \int q_\phi(z \mid x) \log \frac{q_\phi(z \mid x)}{p_\theta(z \mid x)} \, \mathrm{d}z
+\end{aligned}
+$$
+
+The second term is the KL between variational posterior $q_\phi(z \mid x)$ and true posterior $p_\theta(z \mid x)$. The first term is the **evidence lower bound (ELBO)**:
+
+$$
+\mathrm{ELBO}(\theta, \phi; x) \triangleq \int q_\phi(z \mid x) \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \, \mathrm{d}z = \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \right]
+$$
+
+The log marginal then decomposes exactly:
+
+$$
+\log p_\theta(x) = \mathrm{ELBO}(\theta, \phi; x) + D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p_\theta(z \mid x)\big)
+$$
+
+KL is nonnegative, so:
+
+$$
+\log p_\theta(x) \ge \mathrm{ELBO}(\theta, \phi; x)
+$$
+
+![ELBO versus log-likelihood: the blue segment is the ELBO computable on every forward pass; the orange segment is the nonnegative KL gap to log p_theta(x). Optimizing phi only raises the blue bar and thins the orange gap; optimizing theta lifts both ends.](/img/dl_img/loss-functions/elbo-kl-gap.png)
+
+The blue bar is the ELBO available every forward pass; orange is the KL distance to the true log-likelihood. The upper edge $\log p_\theta(x)$ does not depend on encoder parameters $\phi$, so optimizing $\phi$ can only raise the blue bar and thin the orange region; optimizing decoder $\theta$ lifts both ends.
+
+**Why maximizing the ELBO trains the model:**
+
+- With $\theta$ fixed, $\log p_\theta(x)$ does not depend on $\phi$, so **maximizing ELBO is exactly minimizing KL between variational and true posteriors**. The encoder $q_\phi(z \mid x)$ approaches $p_\theta(z \mid x)$ and the bound tightens. Equality iff $q_\phi(z \mid x) = p_\theta(z \mid x)$.
+- Updating decoder $\theta$ raises the bound itself and thereby the data log-marginal $\log p_\theta(x)$.
+
+Alternating or joint optimization of the two networks turns intractable likelihood into coordinated tightening and lifting of a bound.
+
+### Decomposition: reconstruction and prior regularization
+
+The ELBO still contains the joint $p_\theta(x, z)$. Expand $p_\theta(x, z) = p_\theta(x \mid z) p(z)$:
+
+$$
+\begin{aligned}
+\mathrm{ELBO}(\theta, \phi; x) &= \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p_\theta(x \mid z) p(z)}{q_\phi(z \mid x)} \right] \\
+&= \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] + \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p(z)}{q_\phi(z \mid x)} \right] \\
+&= \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] - D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big)
+\end{aligned}
+$$
+
+Negating the bound as a minimization loss gives a two-term VAE objective:
+
+$$
+L_{\mathrm{VAE}}(\theta, \phi; x) = -\mathrm{ELBO}(\theta, \phi; x) = \underbrace{-\mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big]}_{\text{reconstruction}} + \underbrace{D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big)}_{\text{prior regularization}}
+$$
+
+Every piece is computable:
+
+1. **Reconstruction.** $-\mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)]$ measures fidelity after compression to the latent and decoding to pixels. If the emission is isotropic Gaussian $\mathcal{N}(x; g_\theta(z), \sigma^2 \mathbf{I})$, article 1 shows this is proportional to MSE: $\frac{1}{2\sigma^2} \|x - g_\theta(z)\|_2^2$. The encoder is driven to keep information the decoder needs.
+
+2. **Prior regularization.** $D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$ keeps each posterior from drifting far from the prior. Without it, the encoder maps samples to isolated spikes (variance toward zero) and the latent fills with undefined holes. At test time, draws from $p(z) = \mathcal{N}(0, \mathbf{I})$ land in uncovered holes and decode to noise. The KL term pulls posterior ellipsoids toward the origin and into overlap, forming a dense, continuously sampleable manifold.
+
+The relative weights of the two terms are fixed by the probability model, not by ad hoc engineering. In practice an exogenous $\beta$ ($\beta$-VAE) balances reconstruction against manifold smoothness, or annealing is used to reduce early posterior collapse.
+
+### Backpropagation: the reparameterization trick
+
+After writing $L_{\mathrm{VAE}}$, the implementation obstacle is that **the reconstruction expectation is over $z \sim q_\phi(z \mid x)$, which depends on $\phi$**.
+
+The encoder gradient has the form:
+
+$$
+\nabla_\phi \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big]
+$$
+
+In the graph, $z$ is a random sample from $q_\phi$. Sampling has no deterministic analytic derivative, so the gradient cannot pass through the expectation. A score-function (REINFORCE) estimator has huge variance and tends to diverge in deep nets.
+
+Kingma and Welling use the **reparameterization trick**: **move non-differentiable sampling off the parameter trunk and rewrite it as a continuous algebraic map from independent noise and deterministic network outputs.**
+
+Assume a diagonal Gaussian variational posterior $q_\phi(z \mid x) = \mathcal{N}\big(z; \boldsymbol{\mu}_\phi(x), \operatorname{diag}(\boldsymbol{\sigma}_\phi^2(x))\big)$. The encoder predicts $\boldsymbol{\mu}_\phi(x)$ and $\log \boldsymbol{\sigma}_\phi^2(x)$. Draw exogenous noise:
+
+$$
+\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+then write $z$ as a deterministic location-scale map:
+
+$$
+z = g_\phi(x, \boldsymbol{\epsilon}) \triangleq \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}
+$$
+
+where $\odot$ is elementwise product. The integral over the parameterized distribution becomes an integral over a parameter-free $\mathcal{N}(0, \mathbf{I})$:
+
+$$
+\mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] = \mathbb{E}_{\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\Big[ \log p_\theta\big(x \mid \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}\big) \Big]
+$$
+
+```mermaid
+flowchart TB
+    subgraph S1["Original non-differentiable sampling"]
+        direction LR
+        a1["Input x"] --> a2["Encoder<br/>q_φ(z∣x)"]
+        a2 --> a3["Sample"]
+        a3 -->|"gradient blocked"| a4["Latent z"]
+        a4 --> a5["Decoder<br/>p_θ(x∣z)"]
+    end
+    subgraph S2["Reparameterized differentiable graph"]
+        direction LR
+        b1["Input x"] --> b2["μ_φ(x)"]
+        b1 --> b3["σ_φ(x)"]
+        b4["Exogenous noise<br/>ε ~ N(0, I)"] --> b5["z = μ + σ⊙ε"]
+        b2 --> b5
+        b3 --> b5
+        b5 --> b6["Decoder<br/>p_θ(x∣z)"]
+        b6 -.->|"gradient flows"| b1
+    end
+    S1 ~~~ S2
+```
+
+The expectation is now over a distribution independent of $\phi$, so $\nabla_\phi$ passes through:
+
+$$
+\nabla_\phi \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] = \mathbb{E}_{\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\left[ \nabla_z \log p_\theta(x \mid z) \cdot \nabla_\phi g_\phi(x, \boldsymbol{\epsilon}) \right]
+$$
+
+One $\boldsymbol{\epsilon}$ per forward pass yields an unbiased, low-variance Monte Carlo gradient.
+
+The prior KL $D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$ has a closed form for two Gaussians and does not need reparameterized samples (Appendix 7.A). Reparameterization opens the reconstruction path from the sampling node to encoder parameters $\phi$.
+
+## Summary: limits of explicit density and the turn to implicit models
+
+Three explicit-density families all aim at $p_{\mathrm{data}}(x)$, each paying a different algebraic price for normalization and integration in high dimension:
+
+| Explicit family | Representative models | Likelihood mechanism |
+| :--- | :--- | :--- |
+| **Autoregressive** | PixelCNN, WaveNet, autoregressive LLMs | Chain rule: $p_\theta(x) = \prod_{i=1}^D p_\theta(x_i \mid x_{<i})$ |
+| **Normalizing flows** | RealNVP, Glow | Change of variables: $\log p_X(x) = \log p_Z(f^{-1}(x)) + \log \lvert \det J \rvert$ |
+| **VAE / ELBO** | VAE, VQ-VAE, $\beta$-VAE | Variational bound: $\log p_\theta(x) \ge \mathrm{ELBO}(\theta, \phi; x)$ |
+
+Each supplies an exact density or a differentiable bound. In engineering and perceptual quality the compromises become structural bottlenecks:
+
+- **Autoregressive cost is sampling throughput.** Teacher forcing and causal masks parallelize training; at inference each new token or pixel waits on the previous output. Serial dependence forbids parallel sampling. Accumulated steps also introduce exposure bias; long-range topology is expensive to keep.
+- **Flow cost is network capacity.** Change of variables requires an inverse $f^{-1}$ and an easy Jacobian, so the net is assembled from coupling layers and similar bijections. Free nonlinear feature maps are locked; parameter counts grow while high-dimensional fit remains limited.
+- **VAE cost is a relaxed bound and a posterior approximation.** The true marginal is intractable, so ELBO is optimized; a Gaussian variational family often cannot match a complex posterior, leaving a residual gap. MSE under a Gaussian emission averages plausible outputs (blur). An overly strong decoder may ignore the latent and collapse the posterior.
+
+On continuous perceptual data (high-resolution images and audio), explicit density shares a bottleneck: **to evaluate a probability or a bound, the model must compromise on generation speed, architectural freedom, or density accuracy.**
+
+A deeper question follows. Many generation tasks only need **realistic, diverse samples**. Must training evaluate $\log p_\theta(x)$ explicitly?
+
+If a generator **drops an analytic density** and keeps only a deterministic map $G_\theta(z)$ from low-dimensional Gaussian noise to high-dimensional samples, likelihood and its bound cannot be written, and classical maximum likelihood fails. How then can a loss measure the macroscopic gap between generated and data distributions?
+
+That is article 8 of the series (distribution comparison without an explicit likelihood): WGAN approximating Wasserstein distance in dual space with an adversarial critic, and score matching / diffusion learning the log-density gradient without normalization—likelihood-free comparison outside the explicit-density frame.
+
+---
+
+## Appendix 7.A: Closed-form KL between a Gaussian variational posterior and a standard Gaussian prior
+
+In the standard VAE the prior is a $d$-dimensional isotropic standard normal:
+
+$$
+p(z) = \mathcal{N}(0, \mathbf{I}) = \frac{1}{(2\pi)^{d/2}} \exp\left( -\frac{1}{2} z^\top z \right)
+$$
+
+The encoder posterior is a Gaussian with diagonal covariance:
+
+$$
+q_\phi(z \mid x) = \mathcal{N}\big(\boldsymbol{\mu}, \operatorname{diag}(\boldsymbol{\sigma}^2)\big) = \frac{1}{(2\pi)^{d/2} \prod_{j=1}^d \sigma_j} \exp\left( -\frac{1}{2} \sum_{j=1}^d \frac{(z_j - \mu_j)^2}{\sigma_j^2} \right)
+$$
+
+with $\boldsymbol{\mu} = \boldsymbol{\mu}_\phi(x)$, $\boldsymbol{\sigma} = \boldsymbol{\sigma}_\phi(x)$. By definition:
+
+$$
+D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big) = \int q_\phi(z \mid x) \log \frac{q_\phi(z \mid x)}{p(z)} \, \mathrm{d}z = \mathbb{E}_{q}\big[ \log q_\phi(z \mid x) \big] - \mathbb{E}_{q}\big[ \log p(z) \big]
+$$
+
+Dimensions are independent, so the integral splits into $d$ one-dimensional integrals.
+
+- First term: negative differential entropy of the variational distribution
+
+    $$
+    \log q_\phi(z \mid x) = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{1}{2}\sum_{j=1}^d \frac{(z_j - \mu_j)^2}{\sigma_j^2}
+    $$
+
+  Expectation under $z \sim q_\phi(z \mid x)$. Since $\mathbb{E}_q[(z_j - \mu_j)^2] = \sigma_j^2$, the last term averages to $\frac{d}{2}$:
+
+    $$
+    \mathbb{E}_{q}\big[ \log q_\phi(z \mid x) \big] = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{d}{2}
+    $$
+
+- Second term: expected log prior density
+
+    $$
+    \log p(z) = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d z_j^2
+    $$
+
+  $\mathbb{E}_q[z_j^2] = \mu_j^2 + \sigma_j^2$, so:
+
+    $$
+    \mathbb{E}_{q}\big[ \log p(z) \big] = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d (\mu_j^2 + \sigma_j^2)
+    $$
+
+Subtract; $-\frac{d}{2}\log(2\pi)$ cancels:
+
+$$
+    \begin{aligned}
+    D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big) &= -\frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{d}{2} + \frac{1}{2}\sum_{j=1}^d (\mu_j^2 + \sigma_j^2) \\
+    &= -\frac{1}{2} \sum_{j=1}^d \left( 1 + \log \sigma_j^2 - \mu_j^2 - \sigma_j^2 \right)
+    \end{aligned}
+$$
+
+For numerical stability the encoder typically emits $s_j = \log \sigma_j^2$, so $\sigma_j^2 = \exp(s_j)$. The term is fully vectorized and yields exact gradients with no sampling.
