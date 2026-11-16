@@ -146,5 +146,13 @@
   "sidebar.tutorialSidebar.category.Analyzing the YOLO Series": {
     "message": "YOLO 系列解析",
     "description": "The label for category 'Analyzing the YOLO Series' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Fundamentals of Deep Learning": {
+    "message": "深度學習基礎",
+    "description": "The label for category 'Fundamentals of Deep Learning' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Convolutional Neural Networks": {
+    "message": "卷積神經網路",
+    "description": "The label for category 'Convolutional Neural Networks' in sidebar 'tutorialSidebar'"
   }
 }

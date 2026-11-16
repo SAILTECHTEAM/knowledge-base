@@ -1,0 +1,615 @@
+---
+sidebar_position: 9
+title: "Training Deep CNNs"
+description: "Normalization and residual connections: how batch, layer, instance, and group normalization differ, and how the residual topology shapes gradient flow."
+---
+
+# Training Deep CNNs
+
+:::info[Scope]
+This article examines a core engineering problem that runs through the design of deep convolutional neural networks: when more convolutional layers are stacked to increase representational capacity, why does the optimization algorithm stall on the training set? How can the computation inside a layer and the connection between layers be reworked so that the added layers can actually be driven by the optimizer?
+
+The argument follows the logic of technical problem solving. First, the motivation for increasing depth is examined in order to clarify the gap between expressive power and trainability. Second, the analysis moves inside a single layer, using batch normalization (Batch Normalization, BN) to break down the mean, the variance, and the learnable affine transformation, and to distinguish the real mechanisms through which BN affects the training dynamics. Third, batch normalization, layer normalization (Layer Normalization, LN), and group normalization (Group Normalization, GN) are compared under a unified four-dimensional tensor view, covering their statistic ranges and their applicable constraints. Fourth, the attention shifts to inter-layer connections: the degradation of deep plain networks is analyzed, and the parameterization change by which the residual connection reframes "fitting the identity" as "approximating zero" is derived. Fifth, the protective effect of the residual topology on information flow and gradient flow is analyzed, together with projection matching and residual branch design. Sixth, normalization and residual connections are brought together, with a side-by-side comparison of how operator placement in post-activation and pre-activation affects the identity pass-through path. The appendices give the mathematical derivation details and a PyTorch reference implementation covering both activation orders.
+:::
+
+## Why We Want More Depth
+
+Before discussing how to improve training, the first question is: why do researchers have a natural incentive to make convolutional networks deep for computer vision tasks? The motivation does not rest on a blind assumption that "deeper is better"; it follows from the computational nature of hierarchical feature extraction by convolution operators.
+
+### Continuous Feature Transformations and Hypothesis Space Capacity
+
+In a single convolutional layer, the kernel extracts low-order geometric primitives — edges, color blobs, simple textures — through a weighted sum over the local receptive field followed by a nonlinear activation (see [the mechanism of the convolution layer](./convolution-in-cnns)). A single operator has a limited geometric span, and the feature transformation it can perform covers only local linear combinations and a single thresholding step.
+
+To recognize higher-order concepts such as a "wheel", a "dog face", or even an "entire truck", which carry complex spatial configurations and a high degree of semantic abstraction, the network must apply successive transformations to the features:
+
+$$x_1 = \sigma(W_1 * x_0), \quad x_2 = \sigma(W_2 * x_1), \quad \dots, \quad x_L = \sigma(W_L * x_{L-1})$$
+
+As the depth $L$ grows, nested nonlinear functions compose layer by layer, so the capacity of the function family (the hypothesis space) that the whole network can fit changes significantly. Although the Universal Approximation Theorem shows that a single-hidden-layer feedforward network with sufficient width can in theory approximate any continuous function on a compact set, in practice a shallow and wide network needs a number of neurons that grows exponentially with problem complexity in order to express complex hierarchical logic, whereas a deep network, by reusing features at multiple levels, expresses the same hierarchical function composition with a polynomial number of parameters.
+
+At the same time, the deep structure combined with [downsampling](./downsampling-in-cnns) in the middle of the network rapidly enlarges the region of the input image covered by each neuron of the deep feature maps (the theoretical and effective receptive field), which allows larger-scale contextual constraints to be captured. This drives the network to build a natural hierarchical representation from the bottom up: shallow layers focus on generic local textures, middle layers assemble partial components of objects, and deep layers aggregate them into global abstract semantics.
+
+### The Gap Between Expressiveness and Trainability
+
+However, every theoretical argument that "deep networks are more expressive" rests on the existence of the hypothesis space — namely, on the premise that some weight combination objectively exists in the parameter manifold and can express an excellent classification function.
+
+This immediately raises a key contradiction: **the fact that the network can represent a mapping mathematically does not imply that a gradient-based stochastic optimization algorithm can find that solution**.
+
+As the number of layers grows, chains of matrix multiplication, nonlinear activations, and spatial transformations introduce two major optimization obstacles:
+
+- **Fluctuation of the within-layer numerical distribution**: a small perturbation in the weights of an early layer, amplified through dozens of consecutive multiplications and nonlinearities, can cause severe shifts in the scale of the activations or saturated truncation when it reaches a later layer;
+- **Attenuation or distortion of gradients across layers**: backpropagation relies on the chain product of Jacobian matrices, and excessive depth easily drives the numerical magnitude toward zero or corrupts the direction, leaving the shallow weights without an effective supervision signal.
+
+The core task in making deep CNNs trainable is therefore not to keep expanding the theoretical capacity of the network, but to **reshape the conditions of forward numerical computation and backward gradient propagation so that the added layers can actually be driven by the optimizer**. In modern CNN architectures this task splits cleanly along two dimensions: **within-layer normalization of the numerical scale**, and **topological reconstruction of the information flow between layers through residual connections**.
+
+## Normalization: First Look Inside a Single Layer
+
+The most direct entry point for making deep networks trainable is to examine the numerical quality of the output inside each convolutional layer. If the activations of every layer already suffer severe mean drift or scale divergence before the nonlinear activation, every subsequent layer must keep adapting to unpredictable input scales.
+
+**Batch normalization (BN)** is the most standard within-layer normalization operator in modern CNNs. The complete computation is examined below using a standard 2D convolutional feature tensor as the example.
+
+### Computation Dimensions and the Standardization Procedure
+
+Assume a convolutional layer outputs a four-dimensional feature tensor $X \in \mathbb{R}^{N \times C \times H \times W}$, where $N$ is the number of samples in the current mini-batch, $C$ the number of feature channels, and $H$ and $W$ the height and width of the feature map.
+
+The core design principle of batch normalization is: **each channel is normalized independently, and the statistics are pooled jointly over the spatial and sample dimensions**.
+
+For a given channel $c \in \{1, 2, \dots, C\}$, the set of elements entering the statistics contains the values at all $(H, W)$ spatial positions of that channel for all $N$ samples of the current mini-batch. The total number of elements in this set is:
+
+$$m = N \times H \times W$$
+
+For channel $c$, the scalar mean $\mu_c$ and the scalar variance $\sigma_c^2$ of the current mini-batch are computed as:
+
+$$\mu_c = \frac{1}{m} \sum_{n=1}^N \sum_{h=1}^H \sum_{w=1}^W X_{n, c, h, w}$$
+
+$$\sigma_c^2 = \frac{1}{m} \sum_{n=1}^N \sum_{h=1}^H \sum_{w=1}^W (X_{n, c, h, w} - \mu_c)^2$$
+
+After the channel statistics have been obtained, every element at every spatial position of that channel is standardized to zero mean and unit variance:
+
+$$\widehat{X}_{n, c, h, w} = \frac{X_{n, c, h, w} - \mu_c}{\sqrt{\sigma_c^2 + \epsilon}}$$
+
+In the formula, $\epsilon > 0$ (typically $10^{-5}$) is a very small numerical constant. It prevents a division by zero when the variance is extremely small, which would leave the expression undefined, and at the same time it improves the numerical stability of differentiating the denominator.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    X["Input channel slice X_{:, c, :, :}<br/>Shape: (N, H, W)"] --> STAT["Compute channel mean μ_c and variance σ_c²<br/>Element count m = N × H × W"]
+    STAT --> NORM["Standardize: x̂ = (x - μ_c) / √(σ_c² + ε)"]
+    NORM --> AFFINE["Affine transform: y = γ_c · x̂ + β_c<br/>Learnable parameters γ_c, β_c"]
+    AFFINE --> OUT["Output channel slice Y_{:, c, :, :}"]
+```
+
+### The Role of the Learnable Affine Transformation
+
+Simply forcing the activation distribution down to zero mean and unit variance has one side effect: it arbitrarily strips away the original scale expressiveness of the features. Take an activation function such as Sigmoid or Tanh: confining the input to the neighborhood of 0 pushes the data almost entirely into the nearly linear flat region, which destroys the nonlinear expressive potential of the activation. Even for ReLU, the non-negative truncation discards a fixed proportion of the features once the mean has been zeroed.
+
+To restore the representational freedom the network requires, BN introduces a pair of **learnable parameters** aligned with the channel dimension after standardization — a scale coefficient $\gamma_c$ and a shift coefficient $\beta_c$:
+
+$$Y_{n, c, h, w} = \gamma_c \widehat{X}_{n, c, h, w} + \beta_c$$
+
+For a layer with $C$ channels, BN introduces only $2C$ additional learnable scalar parameters ($\gamma, \beta \in \mathbb{R}^C$).
+
+The key significance of this parameter pair is that it sets "maintaining a standard scale" as an **optimization target rather than an inviolable hard constraint**:
+
+- If the optimizer judges that keeping a layer at zero mean and unit variance is most favorable for training, it can set $\gamma_c \approx 1, \beta_c \approx 0$;
+- If backpropagation shows that the layer is better off representing the original unnormalized statistics, the optimizer only needs to update the parameters to $\gamma_c = \sqrt{\sigma_c^2 + \epsilon}$ and $\beta_c = \mu_c$ to restore the input feature $X$ without loss.
+
+### Switching Statistics Between Training and Inference
+
+In training mode, the $\mu_c, \sigma_c^2$ used in every forward pass are taken in real time from the current mini-batch alone. As a result, when the same sample is propagated under different batch compositions, the other samples it is mixed with differ, and its normalized output carries a small stochastic perturbation.
+
+During deployment and inference, however, the input is often a single image ($N=1$). The variance across samples cannot be computed in that case (the denominator becomes 0), and inference must be deterministic: the output for a given image must never depend on which other samples were fed to the network alongside it.
+
+To this end, BN maintains an **exponential moving average (Exponential Moving Average, EMA)** of the whole-dataset statistics during training, serving as an unbiased estimate of the population mean and variance:
+
+$$\mu_{\text{run}} \leftarrow (1 - \text{momentum}) \cdot \mu_{\text{run}} + \text{momentum} \cdot \mu_{\text{batch}}$$
+
+$$\sigma_{\text{run}}^2 \leftarrow (1 - \text{momentum}) \cdot \sigma_{\text{run}}^2 + \text{momentum} \cdot \sigma_{\text{batch}}^2$$
+
+After entering evaluation/inference mode (such as PyTorch's `model.eval()`):
+
+1. All parameter updates are frozen, and the instantaneous statistics of the current batch are no longer computed;
+2. The accumulated global statistics $\mu_{\text{run}}, \sigma_{\text{run}}^2$ are used in place of $\mu_c, \sigma_c^2$ for standardization;
+3. The whole BN layer then degenerates into a purely linear scaling and offset operation, and it can even be statically fused with the preceding convolution weights before inference (Conv-BN Folding), which removes it entirely from the inference computation graph.
+
+### How BN Affects Training: Facts and Interpretations
+
+Early literature often attributed the effectiveness of BN solely to "reducing internal covariate shift (Internal Covariate Shift, ICS)". Later in-depth work (such as Santurkar et al., NeurIPS 2018) showed that this explanation lacks rigorous causal support. A technical analysis has to separate clearly between **computational facts**, **experimental observations**, and **mechanism-level explanations**:
+
+- **Established computational facts**:
+  - BN makes the feature scale insensitive to the absolute scaling of the weight kernel. If the convolution kernel of a layer is enlarged by a factor of $k$ ($W \to k W$), the mean grows by $k$ and the standard deviation grows by $k$ as well, so the scalar $k$ cancels exactly in the quotient ($\frac{k X - k \mu}{k \sigma} = \widehat{X}$), and the standardized forward features stay unchanged.
+  - In backpropagation, the scale of the weight gradient is inversely proportional to the magnitude of the weight itself ($\frac{\partial Y}{\partial (kW)} = \frac{1}{k} \frac{\partial Y}{\partial W}$). Large weights therefore spontaneously reduce their own effective learning rate, which naturally curbs the gradient-explosion risk caused by continuously growing weights.
+- **Observed experimental phenomena**:
+  - The network can be trained with a much larger learning rate, and its sensitivity to the scale of the random parameter initialization drops significantly;
+  - Training usually converges several times faster, and the dependence on gradient clipping and fine-grained hyperparameter tuning is greatly reduced.
+- **Consensus explanation at the mechanism level**:
+  - **Smoothing the loss surface**: the main contribution of BN is that it constrains the Lipschitz constants of the loss function and of its gradient, which makes the local geometry of the loss surface more predictable (more stable gradient directions, smaller curvature jumps). This allows a first-order optimizer to explore safely with larger step sizes instead of falling into oscillation.
+
+## Where Different Normalizations Differ
+
+BN is the preferred choice for convolutional networks, but its core weakness is already exposed in its computational definition: **its statistics depend strongly on the batch size $N$**.
+
+In tasks such as high-resolution image segmentation, object detection, or long-video understanding, memory constraints may force the batch size per GPU down to 2 or even 1. The $\mu_c, \sigma_c^2$ computed from so few samples then carry a huge sampling variance, training fluctuates violently, and the training-set statistics deviate greatly from the global statistics, which collapses test performance.
+
+Multiple normalization variants have been proposed in response. All of them share exactly the same form (standardization + affine scaling and shifting), and their essential difference is only this: **over which dimensions of the four-dimensional tensor $X \in \mathbb{R}^{N \times C \times H \times W}$ the subsets used for the mean and the variance are drawn**.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph BN_BOX [Batch Norm: across samples, per channel]
+        direction TB
+        B1["Statistic range: (N, H, W)<br/>Independent dimension: C"]
+        B2["Number of mean/variance pairs: C scalars"]
+        B3["Depends on batch size: yes"]
+    end
+
+    subgraph LN_BOX [Layer Norm: single sample, across all channels]
+        direction TB
+        L1["Statistic range: (C, H, W)<br/>Independent dimension: N"]
+        L2["Number of mean/variance pairs: N scalars"]
+        L3["Depends on batch size: no"]
+    end
+
+    subgraph GN_BOX [Group Norm: single sample, across the channels of a group]
+        direction TB
+        G1["Statistic range: (C/G, H, W)<br/>Independent dimension: (N, G)"]
+        G2["Number of mean/variance pairs: N × G scalars"]
+        G3["Depends on batch size: no"]
+    end
+
+    BN_BOX ~~~ LN_BOX ~~~ GN_BOX
+```
+
+### Side-by-Side Comparison of the Statistics
+
+To check the boundaries of the three mainstream normalization methods precisely, their statistic sets $\mathcal{S}$ are defined uniformly:
+
+$$\mu = \frac{1}{|\mathcal{S}|} \sum_{i \in \mathcal{S}} x_i, \quad \sigma^2 = \frac{1}{|\mathcal{S}|} \sum_{i \in \mathcal{S}} (x_i - \mu)^2$$
+
+1. **Batch Normalization (BN)**:
+   - **Statistic set**: $\mathcal{S}_{\text{BN}} = \{(n, h, w) \mid 1 \le n \le N, 1 \le h \le H, 1 \le w \le W\}$.
+   - **Statistic target**: the pixel values inside a single channel, across all samples and spatial positions. The statistics have shape $(1, C, 1, 1)$.
+   - **Core property**: the computation crosses the sample boundaries.
+2. **Layer Normalization (LN)**:
+   - **Statistic set**: $\mathcal{S}_{\text{LN}} = \{(c, h, w) \mid 1 \le c \le C, 1 \le h \le H, 1 \le w \le W\}$.
+   - **Statistic target**: the pixel values inside a single sample, across all channels and spatial positions. The statistics have shape $(N, 1, 1, 1)$.
+   - **Core property**: the computation takes place entirely inside a single sample, and the statistics are fully decoupled from the magnitude of $N$.
+3. **Group Normalization (GN)**:
+   - **Statistic set**: the total number of channels $C$ is divided into $G$ mutually disjoint channel groups (each with $C/G$ channels), $\mathcal{S}_{\text{GN}} = \{(c, h, w) \mid c \in \text{Group}_g, 1 \le h \le H, 1 \le w \le W\}$.
+   - **Statistic target**: all spatial pixel values inside the same channel group of a single sample. The statistics have shape $(N, G, 1, 1)$.
+   - **Core property**: while preserving the independence of the computation within a single sample, it avoids the semantic blur that LN incurs by averaging over all channels.
+
+### Properties and Applicability Check
+
+| Normalization method | Statistic dimension set | Total number of statistic scalars | Depends on batch size | Consistent between training and inference | Mainstream application scenarios |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BatchNorm (BN)** | $(N, H, W)$ | $C$ | **Yes** (strongly dependent, poor with small batches) | **Inconsistent** (inference uses the global running statistics) | Standard vision classification backbones (batch larger than 16~32) |
+| **LayerNorm (LN)** | $(C, H, W)$ | $N$ | **No** | **Fully consistent** | NLP, Transformer sequence models, ViT, some small-kernel convolutional networks |
+| **GroupNorm (GN)** | $(C/G, H, W)$ | $N \times G$ | **No** | **Fully consistent** | Small-batch vision models under memory pressure, such as object detection and instance segmentation |
+
+In a classic CNN, the convolution kernels of different channels usually specialize in different types of spatial features (horizontal edges, green blobs, and the like), and the spatial activation responses of the channels often have markedly different physical scales and variances. Computing the mean and the variance uniformly over all channels (as LN does) tends to flatten the relative activation differences between channels, so on early standard CNNs LN usually performs worse than BN.
+
+GN (Wu & He, ECCV 2018), while preserving the advantage of computing within a single sample, places related feature channels in the same group and normalizes them together, which successfully resolves the difficulty of training CNNs with small batches.
+
+This survey shows that: **normalization successfully keeps the numerical scale of every layer's output inside a controllable interval, resolving the optimization collapse caused by the divergence or truncation of the forward products**.
+
+But this only solves the "within-layer" problem. When the depth of the network grows from twenty layers to fifty, one hundred, or even a thousand, a new obstacle erupts in the **inter-layer connection topology**.
+
+## Residual Connections: How Layers Connect
+
+Even when every layer is guarded by BN against a numerical scale explosion, once the network reaches forty or fifty layers researchers still observe an anomalous phenomenon: the network does not become stronger, and convergence becomes harder instead.
+
+### The Degradation Problem: Anomalous Rise in Training Error
+
+Intuitively, when a deep and complex model performs badly on the test set, the first suspicion is **overfitting (Overfitting)** — too many parameters let the model memorize the noise of the training samples, which costs it its generalization to new data.
+
+But overfitting has one defining diagnostic signature: the training error keeps dropping toward a very low value, while the validation or test error turns upward.
+
+What is observed in a deep plain convolutional network (Plain Net) is entirely different. He et al. presented the comparison in the original ResNet paper (He et al., CVPR 2016): starting from a well-designed 20-layer plain network that already has BN, the hierarchical structure is held fixed and the depth is simply increased to 56 layers. The result is decisive: **the 56-layer plain network has a higher error rate on the validation set, and its training error is also significantly higher than that of the 20-layer shallow network**.
+
+This phenomenon — accuracy deteriorating rapidly as the depth increases, with the degradation not caused by overfitting — is called the **degradation problem (Degradation Problem)**. The training error itself is already high, which indicates that the problem lies in an **obstructed optimization process**: the optimization algorithm cannot even fit the training set effectively.
+
+### The Identity Mapping Question and Residual Parameterization
+
+The degradation problem puzzles researchers because it contradicts, on purely logical grounds, the most basic implication of structural construction.
+
+A simple thought experiment (Construction by Design) makes this clear: assume a well-trained 20-layer shallow network already exists, with its parameter configuration denoted $\Theta_{20}$. Now construct a 56-layer deep network whose first 20 layers replicate that configuration exactly in structure and parameters, while the 36 additional layers are all configured as **identity mappings (Identity Mapping)**, that is, each layer merely passes its input unchanged to the next:
+
+$$H(x) = x$$
+
+If this were achievable, the 56-layer network would be exactly equivalent to the original 20-layer network in its output, and its training error should certainly not exceed that of the 20-layer version. In other words, the function search space of the deep network **strictly contains** the hypothesis space of the shallow one as a set.
+
+If a solution no worse than the shallow one objectively exists in parameter space, why does gradient descent fail to find this trivial identity solution when training the 56-layer network from scratch?
+
+The core issue is this: **"a solution exists in the parameter space" and "a first-order local optimizer can find that solution along a non-convex loss surface" are two entirely different statements**.
+
+In an ordinary convolutional layer, a standard transformation unit contains a weight matrix with bias followed by a nonlinear activation:
+
+$$\mathcal{F}(x) = \sigma(W * x + b)$$
+
+If this transformation is required to behave exactly as the identity map $\mathcal{F}(x) = x$ everywhere on the input domain, the parameter space faces extremely harsh constraints: the weight kernel $W$ must degenerate into an impulse with a center of 1 and zeros everywhere else; the bias $b$ must be exactly 0; and the activation $\sigma$ (such as ReLU) must not truncate any feature response on the negative half-axis.
+
+In high-dimensional non-convex optimization with stochastic gradient descent, weights are typically initialized randomly from a zero-mean Gaussian distribution. For several consecutively stacked convolutional layers to adjust their weights cooperatively into a strictly matching impulsive identity kernel through backpropagation is an extremely unlikely event on the parameter manifold. Conversely, once the depth reaches several dozen layers, the composition of many consecutive nonlinear transformations makes the loss hypersurface abnormally rugged, littered with many local minima and saddle points. The optimizer is trapped in a suboptimal solution from the starting point and cannot spontaneously "degrade" into the shallow model.
+
+The decisive turn taken by He et al. was to stop requiring the weight layers to fit the target mapping $H(x)$ directly, and instead to decompose the target mapping into two parts: the identity pass-through of the input itself, and the difference the network has to learn — the **residual (Residual)**:
+
+$$F(x) := H(x) - x$$
+
+By placing a shortcut connection (Shortcut Connection / Skip Connection) in parallel with the original nonlinear branch, the total output of the network becomes the element-wise sum of the two:
+
+$$H(x) = F(x) + x$$
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    X[Input x] --> F1[Weight layer / Convolution]
+    F1 --> F2[Normalization and activation]
+    F2 --> F3[Weight layer / Convolution]
+    X ---->|Identity shortcut| ADD((+))
+    F3 -->|Residual branch F x| ADD
+    ADD --> OUT[Output H x = F x + x]
+```
+
+This algebraic reformulation brings a fundamental optimization advantage at the structural level:
+
+- If an intermediate stage has already extracted complete discriminative features, the additional layers that follow do not actually need to introduce new feature transformations for the current task, and the ideal strategy is to keep the status quo;
+- Under the topology $H(x) = x + F(x)$, making the module equivalent to the identity map no longer requires fitting the convolution kernel to a complex impulsive response, and **only requires driving the weights of the residual branch to zero**, that is, letting $F(x) \to 0$;
+- Modern neural networks apply weight decay (Weight Decay, i.e. $L_2$ regularization) widely, and its optimization objective naturally prefers to push the parameters toward the neighborhood of zero where their absolute values are small. Reframing "approximating the identity" as "approximating zero" aligns the prior of the network exactly with the direction of the regularization penalty, and greatly lowers the threshold for the optimizer to maintain an identity pass-through over redundant depth.
+
+## How Residual Structures Affect Information and Gradient Flow
+
+With the residual parameterization in place, the effect of the residual structure on long chains of multiplications is quantified from two directions: the forward data flow and the backward gradient flow.
+
+### Forward and Backward Propagation Through an Ideal Identity Shortcut
+
+To observe the clearest mathematical form, consider first the ideal stacked form of residual blocks without an activation after the addition. Let the network consist of consecutively connected residual units, where unit $l$ takes $x_l$ as input and produces $x_{l+1}$ as output:
+
+$$x_{l+1} = x_l + F_l(x_l, \mathcal{W}_l)$$
+
+Using the recurrence, the forward value from any shallow layer $l$ to any deep layer $L$ (with $L > l$) can be expanded directly into an accumulated sum:
+
+$$x_L = x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+This formula shows that: **the features of any deep layer $x_L$ can be read directly as the shallow features $x_l$ plus the linear superposition of all residual branch outputs along the way**. The shallow information no longer has to decay through the layer-by-layer product of weight matrices; it is delivered straight to the deep layers through the shortcut channel.
+
+Now apply the calculus chain rule to follow the gradient of the total loss $\mathcal{E}$ with respect to the shallow feature $x_l$. Starting the backpropagation from the loss with the deep gradient $\frac{\partial \mathcal{E}}{\partial x_L}$, the shallow gradient is:
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \frac{\partial x_L}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \left( I + \frac{\partial}{\partial x_l} \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i) \right)$$
+
+If the local Jacobian matrix of a single residual unit $x_{l+1} = x_l + F_l(x_l)$ is expanded, its form is:
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = I + J_{F_l}(x_l)$$
+
+where $I$ is the identity matrix and $J_{F_l}(x_l) = \frac{\partial F_l}{\partial x_l}$ is the Jacobian matrix of the residual function with respect to its input. These two gradient formulas reveal the defining properties of backpropagation in a residual network:
+
+1. **The identity gradient channel as a floor**: the parenthesis always contains an identity term $I$. This means that the deep backward gradient $\frac{\partial \mathcal{E}}{\partial x_L}$ can travel back to the shallow layer $x_l$ along the shortcut channel, complete and unobstructed by any product of scaling matrices;
+2. **Breaking the vanishing gradient product**: in a plain network without residual connections, the gradient flow is the product of the Jacobian matrices of all layers along the way, $\prod J_{l}$. If the singular values of many layers are below 1, the product converges to zero exponentially with the depth. In a residual network, the gradient is decomposed into the sum of $I$ and the residual derivative, so even when the Jacobian matrix of the residual branch is small ($\|J_{F}\| \ll 1$), the total gradient is still backed by the identity term $I$;
+3. **Coordinated updates**: the update signal received by the shallow weights is not completely masked by the changes in the intermediate deep layers, which allows the shallow and the deep layers to be updated smoothly under the same optimization clock.
+
+### Identity Shortcuts When the Shapes Match
+
+In the element-wise addition of a residual block ($y = x + F(x)$), the addition operator requires both input tensors to have exactly identical geometric dimensions in memory: equal channel counts ($C_{\text{in}} = C_{\text{out}}$) and identical spatial height and width ($H_{\text{in}} = H_{\text{out}}, W_{\text{in}} = W_{\text{out}}$).
+
+When the resolution and the channel count of the feature map are unchanged, the shortcut branch is a pure straight line that contains no learnable weights and consumes neither computation nor memory parameters:
+
+$$y = x + F(x)$$
+
+This is the standard form of a residual unit in the overwhelming majority of the layers, and it strictly preserves the gradient transmissibility of the identity matrix $I$ derived above.
+
+### Projection Shortcuts When the Channels or the Resolution Change
+
+In a standard CNN architecture, in order to enlarge the receptive field and to compress the computation, the network has to perform one spatial downsampling every few blocks (usually halving the height and the width with stride $S=2$), and at the same time the channel count is usually doubled to compensate for the lost spatial information (for example from 64 to 128).
+
+At this point the input $x$ has shape $(C_{\text{in}}, H, W)$ while the output of the residual branch has shape $(C_{\text{out}}, H/2, W/2)$, and the two paths cannot be added element-wise directly.
+
+To complete the dimension alignment, the shortcut branch has to perform a projection match:
+
+$$y = W_s x + F(x)$$
+
+Modern engineering implementations widely adopt the **$1 \times 1$ convolution projection (Projection with $1 \times 1$ Conv)**: a convolution layer with a $1 \times 1$ kernel and stride 2 (followed by BN) is placed on the shortcut, and its learnable parameters accomplish the strided spatial downscaling and the channel doubling of the feature map at the same time.
+
+It must be emphasized that: **once a weighted linear projection is introduced on the shortcut, the local Jacobian matrix of the shortcut itself is no longer a pure identity matrix $I$ but the transpose of the projection matrix $W_s^T$**. The ideal identity pass-through is therefore locally interrupted. Projection shortcuts are consequently used only once, at the first transition of each resolution stage (Stage), and all subsequent blocks immediately revert to the pure identity shortcut, which keeps the overwhelming majority of the paths in the network dominated by lossless identity data flow.
+
+### Residual Branches of BasicBlock and Bottleneck
+
+Which convolution layers make up the residual function $F(x)$ itself? The residual connection places no restriction on the number of layers or on the topology inside the branch. Under different depth and computation constraints, the ResNet family evolved into two standard internal structures:
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart TD
+    subgraph BB [BasicBlock: used in ResNet-18 / 34]
+        direction TB
+        in1[Input channels C] --> c1["3x3 convolution, channels C"]
+        c1 --> bn1[BN + ReLU]
+        bn1 --> c2["3x3 convolution, channels C"]
+        c2 --> bn2[BN]
+    end
+
+    subgraph BN [Bottleneck: used in ResNet-50 / 101 / 152]
+        direction TB
+        in2[Input channels 4C] --> b1["1x1 convolution, channels C (4x reduction)"]
+        b1 --> bn_b1[BN + ReLU]
+        bn_b1 --> b2["3x3 convolution, channels C (light spatial filtering)"]
+        b2 --> bn_b2[BN + ReLU]
+        bn_b2 --> b3["1x1 convolution, channels 4C (restore the dimension)"]
+        b3 --> bn_b3[BN]
+    end
+
+    BB ~~~ BN
+```
+
+- **BasicBlock (two-layer stack)**: each residual branch consists of two consecutive $3 \times 3$ convolutions, with equal input and output channel counts. The structure is plain and symmetric, and it suits shallower designs such as ResNet-18 and ResNet-34.
+- **Bottleneck (three-layer hourglass)**: when the depth grows beyond 50 layers, the parameter count and the computation of consecutively stacked $3 \times 3$ convolutions become too large. The Bottleneck module adopts a three-layer structure of "$1 \times 1$ dimension reduction $\to$ $3 \times 3$ spatial convolution $\to$ $1 \times 1$ dimension restoration": a $1 \times 1$ convolution first compresses the high-dimensional channel count to one quarter of its original value, the core $3 \times 3$ spatial feature extraction is carried out in the low-dimensional space, and a final $1 \times 1$ convolution restores the channel dimension. This hourglass design cuts the floating-point computation of a single module substantially, which makes hundred-layer and even thousand-layer ultra-deep networks affordable to run in practice.
+
+## How Normalization and Residual Connections Work Together
+
+In modern residual networks, normalization (BN) and the residual connection are not two independent modules that merely coexist side by side; they are tightly interlocked inside the same computational unit. The ordering of the four operator types — convolution (Conv), normalization (BN), activation function (ReLU), and element-wise addition (Addition) — directly determines the optimization behavior of the residual block.
+
+The literature went through a structural evolution from **Post-activation** to **Pre-activation**.
+
+![Comparison of post-activation and pre-activation residual blocks: (a) the original ResNet-v1 keeps a ReLU (orange) after the element-wise addition, so the identity gradient on the shortcut is truncated by that gate; (b) ResNet-v2 moves all BN and ReLU inside the residual branch, so the path after the addition is a pure identity pass-through and the identity term in $\partial x_{l+1}/\partial x_l = I + J_{F_l}$ is no longer destroyed by any operator](/img/dl_img/cnn/resnet-post-pre-activation.png)
+
+### Side-by-Side Comparison of the Operator Ordering
+
+The concrete computation paths of the two are organized as follows:
+
+| Computation stage | Post-activation (original ResNet-v1) | Pre-activation (improved ResNet-v2) |
+| :--- | :--- | :--- |
+| **Entry of the residual branch** | Receives the raw input $x_l$ directly | Normalizes and activates the input first: $\text{ReLU}(\text{BN}(x_l))$ |
+| **Inside the residual branch** | $\text{Conv} \to \text{BN} \to \text{ReLU} \to \text{Conv} \to \text{BN}$ | $\text{BN} \to \text{ReLU} \to \text{Conv} \to \text{BN} \to \text{ReLU} \to \text{Conv}$ |
+| **Element-wise addition node** | $x_l + F_l(x_l)$ | $x_l + F_l(\text{ReLU}(\text{BN}(x_l)))$ |
+| **After the addition** | **Immediately followed by an external activation**: $x_{l+1} = \text{ReLU}(x_l + F_l(x_l))$ | **No subsequent operator at all**: $x_{l+1}$ is emitted directly |
+
+### How Operator Placement Affects the Identity Flow and the Gradients
+
+The two look like a mere reordering of a few operators, yet they produce profound physical differences in backpropagation and in the numerical distribution:
+
+#### Differences in the Transmissibility of the Identity Gradient
+
+In post-activation, the identity flow on the shortcut must pass through a ReLU gate after the addition. Under backpropagation, the composite derivative rule gives the local gradient as:
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \text{diag}(\mathbf{1}_{x_l + F_l(x_l) > 0}) \cdot (I + J_{F_l})$$
+
+If the sum at that position is negative, the derivative of the external ReLU is 0, and the identity matrix $I$ inside the parenthesis is multiplied by 0. When several hundred residual blocks are cascaded, the lossless transmission channel on the shortcut is truncated by a large number of zero gates, and the identity path is no longer fully unobstructed.
+
+In pre-activation, the addition node sits at the outermost layer of the module, and the two signals pass through no nonlinear operator after they are summed. The transmissibility of the backward gradient then follows strictly:
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = I + J_{F_l}$$
+
+No binary gating matrix stands in front of the identity term $I$ any longer, and lossless signal transmission from the deepest layer to the shallowest is genuinely realized. This is precisely what allowed He et al. to extend ResNet to 1001 layers while still converging smoothly.
+
+#### Differences in the Quality of the Input Features Fed to the Convolution Layers
+
+- In post-activation, the trunk features fed into the next residual block have passed through the non-negative truncation of ReLU, and their numerical distribution takes an asymmetric one-sided shape;
+- In pre-activation, BN is moved to the first position inside the residual branch. The feature tensor fed to every convolution kernel of a residual branch has already been re-scaled by BN to the standard scale of zero mean and unit variance, which directly guarantees the optimization conditions for the weights inside the residual branch.
+
+At this point the within-layer numerical normalization control and the between-layer residual topology merge completely in the pre-activation architecture: **BN is responsible for keeping the feature scale fed into every nonlinear branch inside the smooth region, while the clean residual addition node builds an identity information and gradient highway that runs through the whole network without obstruction**.
+
+## Summary
+
+Making a deep convolutional neural network easy to train is, in essence, solving the problem of optimization reachability under consecutive multi-layer transformations:
+
+1. **Motivation and the gap**: the starting point for deepening a network is to expand the capacity of the hypothesis space and to build bottom-up hierarchical semantic representations. But "an optimal solution exists in theory" does not mean "a gradient-based optimizer can find that solution".
+2. **Within-layer normalization (with BN at its core)**: computing the mean and the variance over the $(N, H, W)$ dimensions pulls the features back to a stable numerical scale, and the learnable affine parameters $\gamma, \beta$ preserve the representational freedom. Its essential benefit is smoothing the loss hypersurface and stabilizing the gradient directions. LN and GN remove the dependence on the batch size by adjusting the set of statistic dimensions.
+3. **Between-layer residual connections (with $H(x) = x + F(x)$ at their core)**: by reframing the approximation target as a residual difference, the construction of the identity map degenerates under the weight-decay prior into the simple act of "pushing the residual to zero", which dissolves the degradation problem of deep networks.
+4. **The synergy of the two (pre-activation)**: moving BN and the activation functions into the interior of the residual branch and keeping a clean pass-through after the addition node gives the network both a stable control of the within-layer numerical scale and a clean identity gradient that penetrates hundreds of layers.
+
+---
+
+## Appendix A: Detailed Derivation of Backpropagation Through Residual Gradients
+
+To make it easier to check the gradient formulas in Sections 5 and 6, this appendix gives the layer-by-layer derivation for the ideal residual block and for the post-activation residual block.
+
+### Jacobian Expansion for a Pure Identity Residual Block
+
+Consider the forward recurrence of a residual block without post-activation:
+
+$$x_{l+1} = x_l + F_l(x_l, \mathcal{W}_l)$$
+
+For the deep feature $x_L$ spanning several residual units ($L > l$):
+
+$$x_L = x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+Let the scalar total loss be $\mathcal{E}$. By the multivariable chain rule:
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \frac{\partial x_L}{\partial x_l}$$
+
+where the differentiated term $\frac{\partial x_L}{\partial x_l}$ is the Jacobian matrix between the state variables. Differentiating the summed expression gives:
+
+$$\frac{\partial x_L}{\partial x_l} = \frac{\partial}{\partial x_l} \left( x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i) \right) = I + \frac{\partial}{\partial x_l} \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+Substituting this into the total loss gradient expression yields:
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \left( I + \sum_{i=l}^{L-1} \frac{\partial F_i}{\partial x_l} \right)$$
+
+As long as the summed term inside the parenthesis does not degenerate into $-I$, the identity term $I$ of the gradient always carries the deep error signal $\frac{\partial \mathcal{E}}{\partial x_L}$ back to the shallow layer $x_l$ without obstruction.
+
+### Gating Truncation Derivation with Post-Activation
+
+In the original post-activation architecture, the forward computation is:
+
+$$z_l = x_l + F_l(x_l, \mathcal{W}_l), \quad x_{l+1} = \sigma(z_l)$$
+
+where $\sigma(z) = \max(0, z)$ is the element-wise ReLU. The local Jacobian matrix then becomes:
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \frac{\partial x_{l+1}}{\partial z_l} \frac{\partial z_l}{\partial x_l}$$
+
+Because $\sigma$ is an element-wise nonlinear activation, its Jacobian matrix is diagonal:
+
+$$\frac{\partial x_{l+1}}{\partial z_l} = \text{diag}(\sigma'(z_l)) = \text{diag}(\mathbf{1}_{z_l > 0})$$
+
+And $\frac{\partial z_l}{\partial x_l} = I + J_{F_l}$. Multiplying the two terms gives:
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \text{diag}(\mathbf{1}_{z_l > 0}) \cdot (I + J_{F_l})$$
+
+When the derivative is cascaded over several consecutive units, the product of the Jacobian matrices is:
+
+$$\frac{\partial x_L}{\partial x_l} = \prod_{i=l}^{L-1} \left( \text{diag}(\mathbf{1}_{z_i > 0}) \cdot (I + J_{F_i}) \right)$$
+
+This proves that in post-activation the identity pass-through channel is weighted by a binary gating diagonal matrix at every step, and cannot be expanded directly into an additive accumulated sum as a pure identity can.
+
+---
+
+## Appendix B: Minimal Residual Block Implementation and Structure Verification
+
+This appendix provides a lightweight, self-contained PyTorch implementation that contains both post-activation (the classic ResNet-v1) and pre-activation (ResNet-v2) residual block structures. The code verifies:
+
+1. the tensor shape matching of the identity shortcut and the projection shortcut;
+2. the placement of the convolution, the BN, and the activation under both topologies;
+3. the behavior switch of BN between training mode and inference mode.
+
+```python
+import torch
+import torch.nn as nn
+
+
+class PostActResidualBlock(nn.Module):
+    """Classic post-activation residual block (ResNet-v1 structure)
+    Operation order: Conv -> BN -> ReLU -> Conv -> BN -> (+) -> ReLU
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        # Size-alignment shortcut
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(
+                    in_channels,
+                    out_channels,
+                    kernel_size=1,
+                    stride=stride,
+                    bias=False,
+                ),
+                nn.BatchNorm2d(out_channels),
+            )
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.shortcut(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        out = out + identity
+        out = self.relu(out)  # Activate after the addition (post-activation)
+        return out
+
+
+class PreActResidualBlock(nn.Module):
+    """Improved pre-activation residual block (ResNet-v2 structure)
+    Operation order: BN -> ReLU -> Conv -> BN -> ReLU -> Conv -> (+) [no operator after the addition]
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.bn1 = nn.BatchNorm2d(in_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+
+        # The projection shortcut of the pre-activation structure uses a 1x1 convolution directly for the alignment
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel_size=1,
+                stride=stride,
+                bias=False,
+            )
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.shortcut(x)
+
+        # Activation and normalization are moved to the front inside the residual branch
+        out = self.bn1(x)
+        out = self.relu(out)
+        out = self.conv1(out)
+
+        out = self.bn2(out)
+        out = self.relu(out)
+        out = self.conv2(out)
+
+        # Clean element-wise addition, with no truncating operator after it
+        out = out + identity
+        return out
+
+
+if __name__ == "__main__":
+    # Simulated input feature: batch=2, channels=64, resolution=32x32
+    x = torch.randn(2, 64, 32, 32)
+
+    print("=== 1. Verify the shape of the Post-activation residual block ===")
+    post_block_id = PostActResidualBlock(64, 64, stride=1)
+    post_block_down = PostActResidualBlock(64, 128, stride=2)
+    out_post_id = post_block_id(x)
+    out_post_down = post_block_down(x)
+    print(f"Identity residual block output shape: {list(out_post_id.shape)} (expected: [2, 64, 32, 32])")
+    print(f"Downsampling residual block output shape: {list(out_post_down.shape)} (expected: [2, 128, 16, 16])")
+    assert list(out_post_id.shape) == [2, 64, 32, 32]
+    assert list(out_post_down.shape) == [2, 128, 16, 16]
+
+    print("\n=== 2. Verify the shape of the Pre-activation residual block ===")
+    pre_block_id = PreActResidualBlock(64, 64, stride=1)
+    pre_block_down = PreActResidualBlock(64, 128, stride=2)
+    out_pre_id = pre_block_id(x)
+    out_pre_down = pre_block_down(x)
+    print(f"Identity residual block output shape: {list(out_pre_id.shape)} (expected: [2, 64, 32, 32])")
+    print(f"Downsampling residual block output shape: {list(out_pre_down.shape)} (expected: [2, 128, 16, 16])")
+    assert list(out_pre_id.shape) == [2, 64, 32, 32]
+    assert list(out_pre_down.shape) == [2, 128, 16, 16]
+
+    print("\n=== 3. Verify the behavior switch of BatchNorm between training and inference mode ===")
+    bn = nn.BatchNorm2d(64)
+    bn.train()
+    _ = bn(x)
+    print(f"running_mean is non-zero after the training forward pass: {not torch.allclose(bn.running_mean, torch.zeros(64))}")
+
+    bn.eval()
+    x_single = torch.randn(1, 64, 32, 32)
+    out_eval = bn(x_single)
+    print(f"The single-sample (batch=1) forward pass completes in eval mode, output shape: {list(out_eval.shape)}")
+    print("All checks passed.")
+```

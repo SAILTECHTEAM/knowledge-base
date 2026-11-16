@@ -1,0 +1,92 @@
+---
+sidebar_position: 1
+title: "总览"
+description: "卷积神经网络系列导读：从卷积的数学原理，到特征构建、网络组装与训练管线。"
+---
+
+# 总览
+
+卷积神经网络（CNN）至今仍是图像理解任务的主流架构。这个结构看起来很简单——卷积、归一化、激活层依次堆叠，再由一个头部把特征图转换为类别分数——但其中每一个组件都承载着可度量的代价与特定的失效模式。用 $3 \times 3$ 卷积替代 $5 \times 5$，改变的是感受野的增长速率；用步幅卷积替代池化，改变的是混叠行为；引入残差连接，改变的是优化器需要穿越的梯度地形。
+
+本系列按依赖顺序展开这条决策空间。它从卷积的数学原理出发，最终停在其外围的训练管线上，每一篇文章回答一个问题，并把答案交给下一篇。默认按顺序阅读；当后文主题依赖前文时，文章之间会给出交叉引用。
+
+:::tip[原始笔记]
+本系列所依据的原始笔记见 [📄 CNN 笔记](/files/cv/CNN_Note_v2.pdf)。以下页面是在该笔记基础上重新组织而成的版本，按系列导览中描述的依赖链重排了素材。
+:::
+
+## 系列导览
+
+### 第一部分：卷积算子
+
+讲清卷积层究竟计算了什么，以及这一计算如何落到硬件上。
+
+- [CNN 中的卷积](./convolution-in-cnns)——卷积公式从何而来，为什么框架实现的是互相关，局部连接与权重共享换来了什么，多通道卷积如何组织信息，以及感受野如何随深度扩张。文章最后讨论空洞卷积与可变形卷积，它们改变的是核在哪里采样。
+- [卷积的编程实现](./convolution-implementation)——同一个公式的可执行形态：七重循环、`im2col` + GEMM、隐式 GEMM，以及让卷积在 GPU 上跑得快的分块与共享内存层次结构。文章以 Roofline 模型和基准测试数据收尾，说明为什么 FLOPs 本身无法预测延迟。
+
+### 第二部分：构建特征
+
+讲清如何把卷积的堆叠变成可用的特征表示。
+
+- [CNN 中的下采样](./downsampling-in-cnns)——为什么必须降低空间分辨率，池化与步幅卷积有何不同，下采样为何产生混叠，以及抗混叠滤波为什么必须前置到抽取之前。
+- [CNN 的分类头](./classification-heads)——从空间特征图到类别分数：展平、全连接层、SPP 与 GAP 的取舍，以及 CAM 如何从分类结果中还原出空间解释。
+- [CNN 的高效卷积块](./efficient-convolution-blocks)——分组卷积、深度可分离卷积与倒残差，以及 ConvNeXt 在大核回归之后改动了什么。
+- [CNN 中的通道注意力](./channel-attention)——把 Squeeze-and-Excitation 模块理解为逐通道的动态门控，核算其参数与计算代价，并说明它嵌入高效骨干网络的位置。
+- [CNN 的多尺度特征融合](./multi-scale-feature-fusion)——融合之前先解决对齐问题，三种融合算子的差异，以及从 FPN 到 PANet 再到 BiFPN 的演进路径。
+
+### 第三部分：组装与训练网络
+
+讲清卷积块如何拼装成网络，以及网络如何被优化。
+
+- [深层 CNN 的训练](./training-normalization-residuals)——各类归一化究竟在统计什么，退化现象的成因，以及残差拓扑如何塑造梯度传播。
+- [从卷积块到完整网络](./network-stage-design-and-scaling)——stem、stage 与 head 的划分，模型缩放的三个自由度，以及复合缩放与真实硬件吞吐之间的关系。
+
+### 第四部分：训练管线
+
+讲清网络之外、决定结果是否可信的那部分工作。
+
+- [CNN 的数据准备](./data-preparation)——各个数据集划分分别度量什么，信息泄漏如何发生，图像如何变成张量，以及哪些增强是任务真正需要的。
+- [CNN 的正则化](./regularization)——先诊断再加正则：L2 正则化与 weight decay 的区别，Dropout 与 stochastic depth，早停机制，以及以消融实验驱动正则化选择。
+
+## 学习路径
+
+| 文章 | 核心问题 | 前置知识 |
+| :--- | :--- | :--- |
+| [CNN 中的卷积](./convolution-in-cnns) | 卷积层究竟计算什么，为什么这样计算？ | 线性代数与基础信号处理 |
+| [卷积的编程实现](./convolution-implementation) | 公式如何落到硬件上？ | 矩阵乘法与 GPU 内存层次结构 |
+| [CNN 中的下采样](./downsampling-in-cnns) | 分辨率应当在何时、以何种方式下降？ | 卷积与感受野 |
+| [CNN 的分类头](./classification-heads) | 空间特征如何变成类别分数？ | 空间聚合算子 |
+| [CNN 的高效卷积块](./efficient-convolution-blocks) | 卷积的计算量如何被拆解？ | 多通道卷积与 FLOPs 核算 |
+| [CNN 中的通道注意力](./channel-attention) | 全局摘要比局部感受野多提供了什么？ | 全局平均池化与门控机制 |
+| [CNN 的多尺度特征融合](./multi-scale-feature-fusion) | 不同分辨率的特征如何组合？ | 骨干网络层次结构与上采样 |
+| [深层 CNN 的训练](./training-normalization-residuals) | 为什么深度在见效之前反而有害？ | 优化与梯度流 |
+| [从卷积块到完整网络](./network-stage-design-and-scaling) | 卷积块如何组装与缩放？ | 残差块与归一化 |
+| [CNN 的数据准备](./data-preparation) | 模型看到了什么数据，这些数据又证明了什么？ | 数据集设计与评估方法论 |
+| [CNN 的正则化](./regularization) | 过拟合如何被诊断与处理？ | 训练动态与验证协议 |
+
+## 与本知识库其他部分的衔接
+
+本系列是本知识库视觉类内容的基础层。两个目标检测系列直接建立在其之上：
+
+- [YOLO 系列解析](../../cv/object-detection/yolo-series)——单阶段检测器如何演进，以及骨干网络、颈部与检测头的设计决策如何传导到检测精度与延迟。
+- [目标检测解构](../../cv/object-detection/deconstruction)——从预测载体到颈部架构的检测系统组件级解析。
+
+两个系列都会涉及的特征金字塔、残差骨干、归一化与注意力，在本系列中从 CNN 的视角展开，在检测系列中从检测的视角展开。
+
+## 参考论文
+
+- K. Fukushima, *Visual Feature Extraction by a Multilayered Network of Analog Threshold Elements*（1969）——新认知机，卷积层的直接前身。
+- Y. LeCun, L. Bottou, Y. Bengio, P. Haffner, *Gradient-Based Learning Applied to Document Recognition*（1998）——反向传播在卷积网络上的规模化应用。
+- A. Krizhevsky, I. Sutskever, G. E. Hinton, *ImageNet Classification with Deep Convolutional Neural Networks*（2012）——用 GPU 训练的深度卷积网络，确立了主流架构。
+- K. Simonyan, A. Zisserman, *Very Deep Convolutional Networks for Large-Scale Image Recognition*（2014）——用堆叠的 $3 \times 3$ 卷积换取深度。
+- C. Szegedy 等, *Going Deeper with Convolutions*（2014）——Inception 与多分支特征提取。
+- K. He 等, *Deep Residual Learning for Image Recognition*（2015）——残差连接与退化现象。
+- S. Ioffe, C. Szegedy, *Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift*（2015）——把归一化移入残差分支内部。
+- A. G. Howard 等, *MobileNets: Efficient Convolutional Neural Networks for Mobile Vision Applications*（2017）——深度可分离卷积。
+- M. Sandler 等, *MobileNetV2: Inverted Residuals and Linear Bottlenecks*（2018）——倒残差块。
+- J. Hu, L. Shen, G. Sun, *Squeeze-and-Excitation Networks*（2018）——作为动态门控的通道注意力。
+- T.-Y. Lin 等, *Feature Pyramid Networks for Object Detection*（2017）——多尺度特征融合。
+- S. Woo 等, *CBNet: A Combined Bottom-up and Top-down Feature Pyramid Network*（2019）——PANet 中的双向融合。
+- M. Tan 等, *EfficientDet: Scalable and Efficient Object Detection*（2019）——BiFPN 中的加权双向融合。
+- T. Xiao 等, *Revisiting MobileNetV2 for Image Classification*（2023）——ConvNeXt 与大核的回归。
+- T. Ho, E. Basri, *DropBlock: A regularization method for convolutional networks*（2019）——面向卷积特征图的结构化 dropout。
+- G. Huang 等, *Deep Networks with Stochastic Depth*（2016）——残差分支上的随机深度。
