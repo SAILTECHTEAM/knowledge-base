@@ -1,0 +1,316 @@
+---
+sidebar_position: 6
+title: "TDN: Temporal Difference Networks"
+description: "Temporal Difference Networks: explicitly encoding motion information through dual-level short-term and long-term temporal differences."
+---
+
+# 2D CNN Video Understanding Series (5) — TDN: Temporal Difference Networks
+
+> Series: 2D CNN Video Understanding Series (5) — TDN
+> Original Paper: Limin Wang et al., *TDN: Temporal Difference Networks for Efficient Action Recognition*, CVPR 2021. Precursor: Yan Li et al., *TEA: Temporal Excitation and Aggregation*, CVPR 2020.
+> Links: [arXiv:2012.10071](https://arxiv.org/abs/2012.10071) | Code: [MCG-NJU/TDN](https://github.com/MCG-NJU/TDN) | Precursor: [arXiv:2004.01398](https://arxiv.org/abs/2004.01398)
+> Previous: [GSM: Gate-Shift Module](./gsm) | Start: [TSN: Temporal Segment Networks](./tsn)
+
+Earlier articles in this efficient video understanding series covered sparse segment sampling in [TSN](./tsn), multi-scale temporal relations in [TRN](./trn), zero-FLOP channel shifting in [TSM](./tsm), and learnable gated residuals in [GSM](./gsm). Viewed together, these methods follow a clear convergence trajectory: to avoid the high FLOPs and memory overhead of 3D convolutions, they use a 2D CNN backbone to enable temporal interaction. TSM applies hard channel shifts along the time axis, fixing temporal kernel weights to constants. GSM relaxes those shift coefficients into lightweight, spatially separable, content-adaptive gates.
+
+However, both shifting and gating primarily relocate information across feature maps; motion signals still rely on implicit learning in subsequent convolutional layers. This raises a fundamental question: because temporal change distinguishes video understanding from static image recognition—and temporal differencing is the most direct physical representation of motion—why not incorporate differencing itself as a first-class operator inside the network?
+
+For years, RGB differences were treated only as a cheap proxy for optical flow, typically computed in a separate branch and combined with the RGB backbone via late fusion. This decoupled design breaks end-to-end feature representation and lacks principled alignment on deep semantic features. Temporal Difference Networks (TDN, 2021) address this systematically by modularizing differencing into lightweight, plug-and-play operators and splitting them by feature hierarchy into a short-term module for local high-frequency motion and a long-term module for cross-segment semantic dynamics.
+
+## Precursor Mechanism: TEA
+
+Before analyzing TDN's architecture, consider its direct precursor: TEA (*Temporal Excitation and Aggregation*, CVPR 2020).
+
+In the preceding progression, [TSM](./tsm) fixes channel shifts to temporal constants, while [GSM](./gsm) converts shift coefficients into content-adaptive gates, yet both still defer motion extraction to subsequent convolutions. TEA closes part of that gap with two submodules: Motion Excitation (ME) for channel-wise dynamic modulation and Multiple Temporal Aggregation (MTA) for expanding the temporal receptive field. Together, these form the direct prototype for TDN's short-term and long-term separation.
+
+### Motion Excitation
+
+The Motion Excitation (ME) module computes dynamic channel attention weights indicating which channels respond strongly to motion, rather than outputting dense motion feature maps directly.
+
+Let the input spatio-temporal feature tensor be $\mathbf{X} \in \mathbb{R}^{N \times C \times T \times H \times W}$, where $N$ is the batch size, $C$ the channel count, $T$ the number of sampled frames, and $H, W$ the spatial height and width. To reduce computation, ME first compresses the channel count by a factor of $\frac{1}{r}$ (typically $r = 16$) via a $1 \times 1$ convolution:
+
+$$
+\mathbf{X}^{r} = \mathrm{conv}_{red} * \mathbf{X} \tag{1}
+$$
+
+where $\mathrm{conv}_{red}$ denotes the channel-reduction convolution and $*$ denotes convolution. Next, to capture dynamic displacement between adjacent time steps in feature space, ME computes a spatially aligned temporal difference:
+
+$$
+\mathbf{M}(t) = \mathrm{conv}_{trans} * \mathbf{X}^{r}(t+1) - \mathbf{X}^{r}(t) \tag{2}
+$$
+
+Here $\mathrm{conv}_{trans}$ is a $3 \times 3$ depthwise spatial convolution. Applying a local spatial transformation before subtraction smooths and compensates for small displacements in the next frame, mitigating spatial misalignment from direct differencing. Ablation results in the paper show that this alignment yields roughly a 0.5% accuracy gain.
+
+After obtaining the motion difference feature $\mathbf{M}(t)$, ME applies global average pooling (GAP) over $H \times W$ to produce channel-wise motion statistics $\mathbf{M}^{s}(t) = \text{GAP}(\mathbf{M}(t))$. An expansion convolution restores the original channel count, and an activation function generates the channel modulation weights $\mathbf{A}$:
+
+$$
+\mathbf{A} = 2\sigma(\mathrm{conv}_{exp} * \mathbf{M}^{s}) - 1 \tag{3}
+$$
+
+where $\sigma$ is the Sigmoid function and $\mathbf{A} \in [-1, 1]^{N \times C \times T \times 1 \times 1}$ are bipolar channel weights.
+
+Standard SENet attention weights lie in $[0, 1]$ and can only attenuate channels passively. By scaling Sigmoid to $[-1, 1]$, TEA can both positively excite motion-sensitive channels (weights near $+1$) and actively suppress static background channels (weights near $-1$).
+
+Finally, the weights are applied in residual form:
+
+$$
+\mathbf{X}^{o} = \mathbf{X} + \mathbf{X} \odot \mathbf{A} \tag{4}
+$$
+
+where $\odot$ denotes channel-wise broadcast element-wise multiplication and $\mathbf{X}^{o}$ is the enhanced output feature. The identity residual branch preserves base static appearance semantics; ablations show that removing it drops accuracy by 1.2%.
+
+Appendix visualizations provide direct evidence: in a swimming clip, channels 11 and 25 (responding to moving limbs) receive high weights of 0.90 and 0.58, whereas channels 14 and 42 (capturing the static pool background) are suppressed to 0.08 and 0.05. Nevertheless, GAP introduces a fundamental limitation: collapsing the spatial dimensions tells the network *which channels* contain motion, but eliminates *where* in the frame that motion occurs.
+
+### Multiple Temporal Aggregation
+
+While ME captures short-term motion across channels, Multiple Temporal Aggregation (MTA) enlarges the temporal receptive field without increasing model complexity. Figure 2 from the TEA paper below shows ME (left) and MTA (right).
+
+![TEA ME and MTA modules](https://arxiv.org/html/2004.01398v1/img2.svg)
+
+Following Res2Net's hierarchical design, MTA splits the channels inside a residual block into 4 sub-branches of $\frac{C}{4}$ channels each:
+
+$$
+\begin{aligned}
+\mathbf{X}^{o}_{1} &= \mathbf{X}_{1} \\
+\mathbf{X}^{o}_{2} &= \mathrm{conv}_{spa} * (\mathrm{conv}_{temp} * \mathbf{X}_{2}) \\
+\mathbf{X}^{o}_{i} &= \mathrm{conv}_{spa} * \big(\mathrm{conv}_{temp} * (\mathbf{X}_{i} + \mathbf{X}^{o}_{i-1})\big),\quad i=3,4
+\end{aligned} \tag{5}
+$$
+
+where $\mathrm{conv}_{temp}$ is a 1D depthwise temporal convolution with kernel size 3, and $\mathrm{conv}_{spa}$ is a standard $3 \times 3$ 2D spatial convolution.
+
+The first sub-branch is an identity skip connection preserving single-frame static representations. The second applies factorized spatio-temporal convolution with a temporal receptive field of 3 frames. The third and fourth cascade from the preceding branch output, linearly expanding the effective temporal receptive field to 5 and 7 frames. Because each sub-convolution processes only one quarter of the channels, total FLOPs remain on par with a standard 2D convolution.
+
+Ablations rule out a purely spatial multi-scale effect: applying this cascaded split only in the spatial dimension scores 46.2% on Something-Something V1, nearly identical to the 46.0% baseline. Adding temporal cascade aggregation raises accuracy to 47.5%, confirming that the gain stems from the expanded temporal receptive field.
+
+The appendix also examines temporal convolution initialization. Mathematically, TSM's hard channel shifts correspond to fixed temporal kernels: $[0, 0, 1]$ for shift-left, $[1, 0, 0]$ for shift-right, and $[0, 1, 0]$ for static. Standard Gaussian random initialization for learnable temporal convolutions causes accuracy to drop sharply to 43.6%, whereas initializing with this Part-Shift Pattern before fine-tuning lifts accuracy to 46.0%. ImageNet-pretrained spatial representations are fragile; arbitrary temporal mixing disrupts early feature distributions, whereas shift initialization provides a lossless starting point.
+
+TEA distills differencing into channel attention and expands temporal receptive fields via cascaded splits. Its spatial blind spot and fixed cascade structure directly motivate TDN's hierarchical design.
+
+## First Principles of Temporal Differencing
+
+Before embedding differencing into a CNN, establish the physical conditions under which a temporal difference approximates physical motion.
+
+Classical optical flow theory rests on the brightness constancy assumption. Let $I(x, y, t)$ denote intensity at spatial coordinate $(x, y)$ and time $t$. Over a short interval, a moving point retains constant intensity:
+
+$$
+I(x + u, y + v, t + 1) = I(x, y, t) \tag{6}
+$$
+
+Applying a first-order multivariable Taylor expansion to the left-hand side at $(x, y, t)$ yields:
+
+$$
+I(x + u, y + v, t + 1) \approx I(x, y, t) + \frac{\partial I}{\partial x}u + \frac{\partial I}{\partial y}v + \frac{\partial I}{\partial t}
+$$
+
+Substituting back into Eq. (6) cancels $I(x, y, t)$ on both sides, producing the optical flow constraint equation:
+
+$$
+I_x u + I_y v + I_t = 0 \tag{7}
+$$
+
+where $I_x, I_y$ are spatial partial derivatives and $I_t$ is the temporal partial derivative. In discrete video, $I_t$ is approximated by the difference between consecutive frames: $I_t \approx I(x, y, t+1) - I(x, y, t)$.
+
+Rearranging Eq. (7) gives:
+
+$$
+I_t = -(I_x u + I_y v) = -\nabla I \cdot \mathbf{v} \tag{8}
+$$
+
+where $\nabla I$ is the spatial intensity gradient and $\mathbf{v}$ is the velocity vector. Thus, the temporal difference is proportional to the projection of object velocity onto the local edge normal. It is not arbitrary noise, but a physical quantity encoding both velocity and edge structure.
+
+However, the first-order Taylor expansion holds only when higher-order remainder terms are negligible compared with the first-order term. The second-order remainder scales with $\frac{1}{2}(u^2 I_{xx} + 2uv I_{xy} + v^2 I_{yy})$. Along a single axis, displacement must satisfy:
+
+$$
+|u| \ll \frac{2|I_x|}{\max |I_{xx}|} \tag{9}
+$$
+
+Physically, the right-hand side corresponds to the spatial coherence length of image texture. For natural image edges at full resolution, this coherence length is typically only 1–2 pixels. Only within that small displacement range does a temporal difference behave linearly with respect to optical flow. Downsampling the image spatially by $2\times$ smooths edges and widens the coherence length to roughly 2–4 pixels.
+
+When displacement far exceeds the coherence length—under low frame rates or rapid motion—the first-order approximation breaks down. Pixel subtraction no longer yields a coherent motion gradient, instead producing separated double edges (ghosting artifacts). This mathematical boundary forces a scale-separated design: fine-grained shallow differences for small local displacements, and alignment-robust semantic differences for long-range segments.
+
+## Short-Term Temporal Difference Module (S-TDM)
+
+Figure 3 from the TDN paper below illustrates both core components: short-term enhancement using local differences (left) and long-term enhancement using multi-scale bidirectional gating (right).
+
+![S-TDM and L-TDM](https://arxiv.org/html/2012.10071v2/TDM_CVPR_final.png)
+
+In the TSN framework, a video is divided into $T$ segments, and one representative frame is sampled per segment: $I = [I_1, I_2, \dots, I_T]$. Taking a low-level pixel difference between segment frame $I_i \in \mathbb{R}^{3 \times H \times W}$ and $I_{i+1}$ dozens of frames away immediately violates the coherence length. Instead, S-TDM samples genuinely adjacent frames around $I_i$ in the original high-frame-rate video at relative offsets $k \in \{-2, -1, 1, 2\}$.
+
+Because consecutive frames are separated by roughly $1/30$ second, local displacements usually remain within the linear regime of Eq. (9). The local difference maps are:
+
+$$
+D_k(I_i) = I_{i+k} - I_i, \quad k \in \{-2, -1, 1, 2\} \tag{10}
+$$
+
+Concatenating these four 3-channel difference maps along the channel dimension yields a 12-channel local motion tensor $\mathbf{D}(I_i) \in \mathbb{R}^{12 \times H \times W}$:
+
+$$
+\mathbf{D}(I_i) = \big[ D_{-2}(I_i), D_{-1}(I_i), D_1(I_i), D_2(I_i) \big] \tag{11}
+$$
+
+In the official implementation (`ops/tdn_net.py`), channels are strictly ordered by relative temporal offset $[-2, -1, +1, +2]$.
+
+Running full-resolution 2D convolutions on $\mathbf{D}(I_i)$ for every segment would substantially inflate FLOPs. TDN avoids this with a downsample-process-upsample formulation:
+
+$$
+\mathcal{H}(I_i) = \text{Upsample}\Big( \text{CNN}\big(\text{Downsample}(\mathbf{D}(I_i))\big) \Big) \tag{12}
+$$
+
+The forward pass has three steps:
+1. **Downsample**: $2\times$ average pooling halves spatial resolution.
+2. **Lightweight CNN**: several lightweight 2D convolutions extract motion features at low resolution.
+3. **Upsample**: bilinear interpolation restores spatial resolution to match the backbone feature map.
+
+Processing motion at reduced resolution works because RGB differences are nearly zero across static background regions and produce impulses only along moving foreground edges. The signal is spatially sparse, with energy concentrated in low-frequency contours. Applying $2\times$ average pooling acts as anti-aliasing low-pass filtering while cutting subsequent convolutional FLOPs by three quarters with minimal loss of motion information.
+
+To fuse the extracted motion features $\mathcal{H}(I_i)$ with the backbone appearance features $F_i$, experiments show that lateral residual addition outperforms multiplicative attention in shallow layers:
+
+$$
+\hat{F}_i = F_i + \mathcal{H}(I_i) \tag{13}
+$$
+
+In the first two stages of an ImageNet-pretrained 2D backbone, kernels encode general geometric priors such as edges and textures. Residual addition injects motion responses as incremental signals while preserving the magnitude and distribution of pretrained features. Applying multiplicative attention directly in shallow layers disrupts that balance and hinders optimization.
+
+S-TDM delivers the highest compute-to-accuracy return in TDN, restoring microscopic motion priors lost to sparse segment sampling at negligible cost.
+
+## Long-Term Temporal Difference Module (L-TDM)
+
+While S-TDM captures first-order local motion around each segment, high-level temporal reasoning requires exchanging information across seconds. That is the role of the Long-term Temporal Difference Module (L-TDM).
+
+In deeper ResNet stages, feature maps are heavily downsampled and encode abstract semantics. Fetching raw adjacent pixels is neither practical nor necessary; L-TDM instead computes differences directly between adjacent segment features $F_i$ and $F_{i+1}$.
+
+Because segment features can be separated by 0.5 seconds to several seconds, foreground objects move substantially and camera panning shifts the entire feature map. Direct subtraction of unaligned features degrades semantics rather than isolating motion. L-TDM therefore uses a three-stage pipeline: alignment and compression, multi-scale extraction, and bidirectional gating.
+
+### Alignment and Compression
+
+To reduce compute, a $1 \times 1$ convolution first compresses the channel dimension. To mitigate spatial misalignment between adjacent segments, a depthwise spatial convolution is applied to the subsequent frame's features before subtraction:
+
+$$
+C(F_i, F_{i+1}) = F_i - \text{DepthwiseConv}(F_{i+1}) \tag{14}
+$$
+
+Local 2D filtering smooths and adjusts the next-frame feature map within a local receptive field, absorbing minor coordinate offsets prior to differencing.
+
+### Multi-Scale Extraction
+
+Even after local smoothing, cross-segment displacements span wide scales—from a few pixels for subtle motions to dozens of pixels for large actions. A single fixed kernel cannot cover all magnitudes. L-TDM therefore processes the aligned difference with three parallel branches:
+
+$$
+M(F_i, F_{i+1}) = \text{Sigmoid}\Bigg( \text{Conv}\Big( \sum_{j=1}^{3} \text{Branch}_j(C) \Big) \Bigg) \tag{15}
+$$
+
+The three branches divide the workload:
+- **Direct branch**: leaves the difference map untransformed to preserve full-resolution cues for static or sub-pixel motion.
+- **Local convolution branch**: covers several feature pixels to capture medium-scale displacements.
+- **Global/pooled branch**: applies large-window average pooling as a strong low-pass filter, followed by convolution and upsampling, absorbing large-scale shifts and global trends.
+
+The three branch outputs are summed element-wise, fused via convolution, and passed through Sigmoid to produce a multi-scale spatial motion attention map.
+
+### Bidirectional Modulation
+
+Unlike shallow layers where addition protects pretrained low-level filters, deep semantic features suffer from contamination if unaligned residuals are added directly. L-TDM therefore uses multiplicative attention modulation.
+
+Because temporal context is bidirectional—forward motion ($t \to t+1$) and backward motion ($t+1 \to t$) are both informative—L-TDM averages both directions into a bidirectional spatio-temporal gate:
+
+$$
+\mathcal{G}_i = \frac{1}{2} \Big[ M(F_i, F_{i+1}) + M(F_{i-1}, F_i) \Big] \tag{16}
+$$
+
+At sequence boundaries, the gate reduces to the single available endpoint attention map. The enhanced deep feature is then:
+
+$$
+\hat{F}_i = F_i + F_i \odot \mathcal{G}_i \tag{17}
+$$
+
+where $\odot$ denotes element-wise multiplication.
+
+Here, the temporal difference no longer acts directly as feature content; instead, it is distilled into a spatio-temporal gating mask indicating *where* motion occurs, amplifying action-relevant regions while suppressing static background.
+
+## Placement and Complexity Trade-offs
+
+Figure 2 from the TDN paper below shows the full backbone layout: S-TDM in shallow stages and L-TDM in deep stages.
+
+![TDN short-term and long-term dual-level differencing](https://arxiv.org/html/2012.10071v2/framework_tdn.svg)
+
+- **Shallow stages**: S-TDM is inserted after the stem convolution and Stage 2 residual blocks, where spatial resolution is high and channel count is low. Low-resolution differencing with residual addition preserves pretrained spatial geometry.
+- **Deep stages**: L-TDM is inserted after Stage 3 through Stage 5 residual blocks, paired with lightweight 1D temporal convolutions inside the blocks. Multi-scale bidirectional gating modulates abstract semantics across segments.
+
+For a standard 8-frame ResNet-50 input ($224 \times 224$):
+- Plain 2D ResNet-50 requires roughly **33 GFLOPs**.
+- Full TDN requires **36 GFLOPs**—an overhead of only **3 GFLOPs (+9%)**.
+- By contrast, standard 3D ResNets exceed **65 GFLOPs**, and two-stream methods multiply compute and storage further for optical flow extraction and inference.
+
+TDN achieves temporal modeling competitive with or exceeding heavy 3D CNNs at near-2D cost by offloading dense motion extraction to downsampled sparse difference streams and compressing high-level temporal interaction into low-rank channel-reduced gates.
+
+**Boundary condition**: S-TDM relies heavily on a relatively static background and small inter-frame displacements. Under severe camera shake or extremely fast object motion, even consecutive frames exceed the coherence length. The difference maps fill with double-edge artifacts and blur, injecting high-frequency spatial noise rather than clean motion cues. Account for this limitation when deploying TDN on drones, action cameras, or other unstable platforms.
+
+## Experimental Audit
+
+The core claims of TDN are evaluated through ablation studies from the original paper.
+
+First, Table 1a tests whether explicit differencing outperforms feature concatenation or averaging at comparable FLOPs:
+
+| Fusion Method | Resolution Handling | Fusion Mechanism | SSV1 Accuracy | FLOPs |
+| :--- | :--- | :--- | :--- | :--- |
+| Concatenation | Full resolution | Linear projection | 41.5% | 35.9G |
+| Averaging | Full resolution | Element-wise sum | 41.5% | 35.9G |
+| Implicit 3D Conv | Full resolution | Convolutional fusion | 46.6% | 38.2G |
+| Short-term Difference (S-TDM) | $2\times$ downsampled | Residual addition | 52.3% | 36.0G |
+
+With the same 8-frame backbone and comparable compute, concatenating or averaging adjacent frames yields only 41.5% on Something-Something V1. Replacing that operation with explicit differencing raises accuracy by over 10 points to 52.3%. Unaligned multi-frame stacking encourages memorizing static backgrounds; explicit differencing cancels static redundancy at the source, forcing network capacity toward dynamic gradients.
+
+Second, Table 1c audits each component of L-TDM:
+
+| Long-Term Configuration | Alignment Conv | Multi-Scale | Attention | SSV1 Accuracy |
+| :--- | :--- | :--- | :--- | :--- |
+| Direct addition | Yes | No | No | 44.1% |
+| Channel attention | Yes | Yes | Channel-only | 50.9% |
+| Without multi-scale | Yes | No | Bidirectional spatio-temporal | 49.7% |
+| Unidirectional gate | Yes | Yes | Unidirectional | 50.0% |
+| Full L-TDM | Depthwise | 3-branch | Bidirectional spatio-temporal | 52.3% |
+
+Replacing spatio-temporal gating in deep layers with direct residual addition drops accuracy from 52.3% to 44.1%, confirming that misaligned deep semantics require gating rather than addition. Removing the multi-scale branches costs 2.6%, and removing bidirectional fusion costs 2.3%.
+
+Third, comparison against contemporary efficient temporal modules under similar compute budgets:
+
+| Module | Backbone | Frames | FLOPs | SSV1 Accuracy |
+| :--- | :--- | :--- | :--- | :--- |
+| TSN baseline | ResNet-50 | 8 frames | 33.0G | 19.7% |
+| 1D Temporal Conv | ResNet-50 | 8 frames | 33.2G | 46.6% |
+| [TSM: Channel Shift](./tsm) | ResNet-50 | 8 frames | 33.0G | 47.1% |
+| TEINet | ResNet-50 | 8 frames | 33.4G | 48.4% |
+| [GSM: Gate-Shift Module](./gsm) | ResNet-50 | 8 frames | 33.1G | 49.8% |
+| TDN | ResNet-50 | 8 frames | 36.0G | 52.3% |
+
+On the motion-heavy Something-Something V1 benchmark, 8-frame TDN outperforms TSM and TEINet by 4–5 points.
+
+Finally, full benchmark comparison across Kinetics-400, Something-Something V1 (SSV1), and Something-Something V2 (SSV2):
+
+| Model | Backbone | Test Protocol | Kinetics-400 | SSV1 | SSV2 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| SlowFast | ResNet-50 | 30 views | 75.6% | - | - |
+| SlowFast + Non-Local | ResNet-101 | 30 views | 79.8% | - | 64.3% |
+| TSM | ResNet-50 | 1 view | 74.7% | 47.1% | 63.4% |
+| TEINet | ResNet-50 | 1 view | 76.2% | 48.4% | 64.0% |
+| TDN (8 frames) | ResNet-50 | 1 view | 76.6% | 52.3% | 64.0% |
+| TDN (16 frames) | ResNet-50 | 1 view | 77.5% | 53.9% | 65.3% |
+| TDN Ensemble | ResNet-101 | 30 views | 79.4% | 56.8% | 68.2% |
+
+Two objective conclusions follow:
+1. On motion-centric Something-Something benchmarks, TDN achieves a substantial lead, validating explicit differencing for complex directional actions.
+2. On appearance-heavy Kinetics-400, TDN matches rather than significantly surpasses contemporary heavy architectures—a parity the authors explicitly report.
+
+:::caution[Evaluation Protocol Note]
+Academic Kinetics-400 results commonly use 30-view testing (10 temporal clips $\times$ 3 spatial crops). A 36 GFLOPs single-view model therefore executes $36 \times 30 = 1080$ GFLOPs per video during 30-view inference. Use single-view FLOPs when estimating production throughput.
+:::
+
+## Summary
+
+TDN provides a principled, hierarchical architecture for explicit motion modeling in 2D CNNs:
+
+- From the first-order Taylor expansion of brightness constancy, temporal differences approximate local velocity projection within the spatial coherence length and degrade to double-edge artifacts beyond it.
+- **S-TDM** exploits the spatial sparsity of pixel differences in shallow layers, applying $2\times$ downsampling, lightweight 2D convolutions, and residual addition to preserve pretrained geometric filters.
+- **L-TDM** handles cross-segment misalignment in deep layers using depthwise alignment, three-branch multi-scale extraction, and bidirectional spatio-temporal gating over abstract semantics.
+
+At roughly 9% marginal FLOPs and without optical flow preprocessing, TDN closes the dynamic perception gap of 2D CNNs. Its separation of shallow residual motion injection from deep semantic gating remains a useful design reference for video Transformer architectures as well.

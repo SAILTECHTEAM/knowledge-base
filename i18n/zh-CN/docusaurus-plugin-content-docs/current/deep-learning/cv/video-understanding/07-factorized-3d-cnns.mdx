@@ -1,0 +1,236 @@
+---
+sidebar_position: 8
+title: "时空因子分解：P3D、R(2+1)D 与 S3D"
+description: "系统对比 P3D、R(2+1)D、S3D 与 CSN 的时空因子分解与通道分离设计。"
+---
+
+# 3D CNN 视频理解系列（二）时空因子分解：P3D、R(2+1)D 与 S3D
+
+> 系列：3D CNN 视频理解系列（二）时空因子分解
+> 原论文：Qiu et al. (P3D, ICCV 2017) ｜ Tran et al. (R(2+1)D, CVPR 2018) ｜ Xie et al. (S3D, ECCV 2018) ｜ Tran et al. (CSN, ICCV 2019)
+> 链接：[P3D](https://arxiv.org/abs/1711.10305) ｜ [R(2+1)D](https://arxiv.org/abs/1711.11248) ｜ [S3D](https://arxiv.org/abs/1712.04851) ｜ [CSN](https://arxiv.org/abs/1904.02811) ｜ 代码：[facebookresearch/R2Plus1D](https://github.com/facebookresearch/R2Plus1D) ｜ [facebookresearch/VMZ](https://github.com/facebookresearch/VMZ)
+> 上一篇：[I3D：膨胀的起点](./i3d) ｜ 下一篇：[SlowFast：双速时空解耦](./slowfast)
+
+在上一篇 [I3D](./i3d) 中，我们看到深层 3D 卷积凭借静态视频不动点无损继承了 ImageNet 的先验，并在 Kinetics 大数据集的加持下展现了稠密时空建模的上限。然而，全三维卷积的代价同样摆在明面上：一个 $k \times k \times k$ 的 3D 卷积核，其参数量与浮点计算量（FLOPs）随着时间窗口大小 $k$ 呈线性倍增，在特征图分辨率稍高的浅层极易诱发显存爆炸，面对样本量有限的数据集时也更容易陷入过拟合。
+
+这便引出了一个根本性的机制疑问：连续视频中的空间外观与时间运动，真的必须在一个紧密耦合的时空立方体卷积核内被联合抽取吗？
+
+回顾 2D 卷积神经网络的演进史，从 Inception 的不对称卷积到 MobileNet 的深度可分离卷积，解耦操作不仅大幅削减了运算开销，往往还能凭借结构约束带来意想不到的泛化收益。将这一思想平移到三维空间，最自然的想法便是**时空因子分解（Spatio-Temporal Factorization）**——将标准的 $k \times k \times k$ 卷积拆分为 $1 \times k \times k$ 的空间卷积与 $k \times 1 \times 1$ 的时间卷积。
+
+从 2017 年的 P3D、2018 年的 R(2+1)D 与 S3D，再到 2019 年探究通道极端解耦的 CSN，这一系列工作共同回答了四个递进的核心问题：
+
+1. 空间与时间卷积该如何拼接？
+2. 拆分之后的精度反超究竟来自何处？
+3. 三维卷积到底该铺在网络的底层还是顶层？
+4. 当时空与通道双重解耦时，什么才是维系网络表达能力的守门员？
+
+本文我们将从数学构造出发，逐一推导这四种代表性方案，并对论文中的关键结论做一次严格的证据审计。
+
+## 因子分解构造
+
+我们先在数学上统一时空因子分解的符号与基础定义。
+
+设输入特征张量为 $\mathbf{X} \in \mathbb{R}^{C_{in} \times T \times H \times W}$，输出特征张量为 $\mathbf{Y} \in \mathbb{R}^{C_{out} \times T \times H \times W}$。标准 3D 卷积采用尺寸为 $k \times k \times k$ 的卷积核（通常 $k=3$），记输入通道数为 $N_{i-1}$，输出通道数为 $N_i$。忽略偏置项时，该层包含的参数量为：
+
+$$
+\text{Params}_{\text{3D}} = N_{i-1} \cdot N_i \cdot k^3 \tag{1}
+$$
+
+所谓的时空因子分解，是指将这一步联合映射拆解为两个连续的低维子操作：
+
+1. **纯空间卷积**（记为 $\mathbf{S}$）：卷积核尺寸为 $1 \times k \times k$，仅在空间平面 $H \times W$ 上聚合局部邻域特征；
+2. **纯时间卷积**（记为 $\mathbf{T}$）：卷积核尺寸为 $k \times 1 \times 1$，仅在时间轴 $T$ 上沿轨迹聚合帧间上下文。
+
+根据两个算子在残差分支内部的拓扑组织方式，P3D（Pseudo-3D Residual Networks）提出了三种典型的组合模块：
+
+$$
+\begin{aligned}
+\text{P3D-A} \quad (\text{串联结构}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{T}(\mathbf{S}(\mathbf{x}_t)) \\
+\text{P3D-B} \quad (\text{并联结构}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{S}(\mathbf{x}_t) + \mathbf{T}(\mathbf{x}_t) \\
+\text{P3D-C} \quad (\text{混合结构}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{S}(\mathbf{x}_t) + \mathbf{T}(\mathbf{S}(\mathbf{x}_t))
+\end{aligned} \tag{2}
+$$
+
+在算子层面，P3D-A 对应级联复合算子 $\mathbf{I} + \mathbf{T} \cdot \mathbf{S}$；P3D-B 对应直接求和算子 $\mathbf{I} + \mathbf{S} + \mathbf{T}$；P3D-C 则是在空间特征 $\mathbf{S}(\mathbf{x}_t)$ 输出之后引出旁路并叠加时间卷积，对应复合算子 $\mathbf{I} + \mathbf{S} + \mathbf{T} \cdot \mathbf{S}$。下图是原论文图 2 的三块拓扑对照，从左到右依次为串联、并联和混合。
+
+<div style={{display: 'flex', gap: '12px', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1a.png" style={{width: '100%', height: 'auto'}} /><div>P3D-A 串联</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1b.png" style={{width: '100%', height: 'auto'}} /><div>P3D-B 并联</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1c.png" style={{width: '100%', height: 'auto'}} /><div>P3D-C 混合</div></div>
+</div>
+
+P3D 的出发点是直观的：既然三种连接方式各有千秋，作者便主张将 P3D-A、P3D-B、P3D-C 像拼积木一样交错堆叠到 ResNet 主干中，并宣称深层网络中的 " 结构多样性（Structural Diversity）" 能够强化特征学习。
+
+然而，我们必须对此提出第一处**证据审计**：
+
+在 UCF-101 数据集上，ResNet-50 基线为 80.8%，纯 P3D-A 为 83.7%，纯 P3D-B 为 82.8%，纯 P3D-C 为 83.0%，而三者混合交错的完整版仅为 84.2%。混合搭法相比最优的单块 P3D-A 仅高出了 0.5 个百分点。在没有多次随机种子标准差支撑的情况下，这 0.5% 完全处于实验的随机波动噪声带内。换句话说，因子分解拆分本身是有效的，但 " 结构多样性 " 更像是事后赋予的叙事包装，并不构成通用的设计原则。
+
+## 参数量与非线性
+
+P3D 在拆分时直接固定了空间卷积与时间卷积的中间通道数，这导致分解后的网络参数量大幅缩水至标准 3D 卷积的约三分之一。Tran 等人在 CVPR 2018 提出的 R(2+1)D 则采取了更为严密的对照思路：**如果我们严格控制分解前后的参数量完全相等，时空拆分还能带来收益吗？**
+
+考虑将 $N_{i-1} \times t \times d \times d$ 的标准三维卷积核分解为 $M_i$ 个 $N_{i-1} \times 1 \times d \times d$ 的空间卷积核，紧接着接入 $N_i$ 个 $M_i \times t \times 1 \times 1$ 的时间卷积核。这里 $M_i$ 是中间隐层特征的通道维度。
+
+为了让分解后的总参数量严格等于标准 3D 卷积的参数量，我们建立等式：
+
+$$
+N_{i-1} \cdot M_i \cdot (1 \cdot d \cdot d) + M_i \cdot N_i \cdot (t \cdot 1 \cdot 1) = N_{i-1} \cdot N_i \cdot (t \cdot d \cdot d) \tag{3}
+$$
+
+提取公因式 $M_i$ 并移项，立刻解得中间子空间的理论维度 $M_i$：
+
+$$
+M_i = \left\lfloor \frac{N_{i-1} \cdot N_i \cdot t \cdot d^2}{N_{i-1} \cdot d^2 + N_i \cdot t} \right\rfloor \tag{4}
+$$
+
+以典型的配置 $d=3, t=3$ 为例，代入式 $(4)$ 可得：
+
+$$
+M_i = \left\lfloor \frac{9 \cdot N_{i-1} N_i}{9 N_{i-1} + 3 N_i} \right\rfloor = \left\lfloor \frac{3 \cdot N_{i-1} N_i}{3 N_{i-1} + N_i} \right\rfloor \tag{5}
+$$
+
+当输入输出通道相等（$N_{i-1} = N_i = N$）时，$M_i \approx \frac{3}{4} N$。
+
+参数量严格匹配之后，R(2+1)D 带来了一个极其关键的结构副产物——**非线性激活层翻倍**。
+
+在标准 3D 卷积中，一次卷积只跟随一个批归一化（BN）与一个激活函数（ReLU）。而在 R(2+1)D 模块中，空间卷积后插入了一组额外的 $\text{BN} + \text{ReLU}$，时间卷积后又跟随一组 $\text{BN} + \text{ReLU}$。在相同参数量与相近 FLOPs 的前提下，网络的非线性映射能力在深度维度上翻了一倍。下图把这两种残差块画在一起：左侧是一次 $t \times d \times d$ 的 3D 卷积，右侧按式 $(4)$ 拆成空间卷积再接时间卷积，中间多出来的那组 BN+ReLU 就是非线性翻倍的落点。原论文没有单独给出可直接引用的结构图，下图按论文图 2 的分解关系重画。
+
+![R(2+1)D 残差块对照](/img/cv_img/video-understanding/r21d-block.png)
+
+在 Kinetics-400 数据集上，从零训练的 18 层 ResNet 实验中，R(2+1)D 的 Top-1 准确率达到 54.2%，显著超越了标准 3D 卷积（51.6%）与 2D 卷积（49.5%）；而在 Sports-1M 上，34 层的同构 R(2+1)D（57.0%）直接超越了 152 层的混搭 P3D（47.9%）整整 9.1 个百分点。
+
+这里需要记录第二处**证据审计**：
+
+R(2+1)D 论文展示了训练误差与测试误差同步下降的良好优化曲线（Train/Test 双降），并将这一优势归功于分解后更容易优化。但事实上，优化难度的改善与非线性层数翻倍两个变量在实验中完全缠绕在一起，原论文并没有做消去中间 ReLU 的隔离实验。因此，准确率的提升只能定性为参数同等下 " 非线性增强与优化改善 " 的共同结果，不可单方面归因于优化更平滑。
+
+## 顶重设计与时间敏感
+
+既然时空分解在结构上成立，那么另一个核心工程问题浮出水面：**在深层卷积神经网络中，所有的层都需要配置三维时序卷积吗？**
+
+Xie 等人在 ECCV 2018 提出的 S3D（Separable 3D）对此进行了系统性的消融。为了探究时间卷积的最佳放置位置，作者设计了一组极具启发性的对比实验：
+
+1. **底重配置（Bottom-heavy）**：从网络的浅层（底层）开始，自底向上逐层将 2D 卷积膨胀为 3D（或可分离 3D）卷积；
+2. **顶重配置（Top-heavy）**：从网络的深层（顶层）开始，自顶向下逐层将 2D 卷积膨胀为 3D（或可分离 3D）卷积。
+
+下图是 S3D 原论文图 1：I2D、I3D、底重 I3D 与顶重 I3D 四种骨架。
+
+![I2D、I3D、底重与顶重四种骨架](https://arxiv.org/html/1712.04851v2/figures/teaser_2.png)
+
+S3D 进一步把 3D Inception 里的联合时空卷积拆成 $1\times k\times k$ 空间卷积再接 $k_t\times 1\times 1$ 时间卷积。下图是这一拆法在 Inception 子模块上的落点：左侧每个分支仍是联合的 3D 卷积，右侧同一拓扑里的时空核被拆成先空间、后时间两步。
+
+<div style={{display: 'flex', gap: '12px', alignItems: 'flex-start', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1712.04851/assets/inc_block_3d.svg" style={{width: '100%', height: 'auto'}} /><div>标准 3D Inception</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1712.04851/assets/sep_inc_block.svg" style={{width: '100%', height: 'auto'}} /><div>可分离 Inception</div></div>
+</div>
+
+实验在计算量（FLOPs）对准确率的平衡曲线上展现出了极其悬殊的分化：在固定的计算预算下，顶重配置的精度曲线全程大幅压制底重配置。下图是原论文图 4：Mini-Kinetics-200 与 Something-something 上的两条曲线，左侧为前者，右侧为后者，实线为顶重，虚线为底重，橙色为可分离版本。
+
+<div style={{display: 'flex', gap: '12px', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://arxiv.org/html/1712.04851v2/figures/acc_flops.png" style={{width: '100%', height: 'auto'}} /><div>Mini-Kinetics-200</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://arxiv.org/html/1712.04851v2/figures/acc-flops-SS.png" style={{width: '100%', height: 'auto'}} /><div>Something-something</div></div>
+</div>
+
+为了解释这一现象，我们不妨审视网络底层与高层卷积核在时间轴上的权重分布。可视化统计表明，网络浅层的时间卷积权重在训练完成后，非中心时间切片的数值高度集中在 0 附近；而在深层特征处，各时间切片的权重方差才显著散开。下图是原论文图 5：按层展示时间偏移上的权重分布，左侧底层集中在零，右侧高层才散开。
+
+![I3D 各层时间切片权重分布](https://arxiv.org/html/1712.04851v2/figures/weight_stats.png)
+
+这在物理机制上很容易理解：浅层特征提取的是局部的空间边缘、颜色和低级纹理，相邻帧之间的像素差异在小感受野下极易退化为高频噪声；只有在网络深层，特征具备了高度抽象的空间语义后，跨帧的时序位移与语义演变才真正具有可判别性。因此，将昂贵的三维计算资源堆叠在浅层是极大的算力浪费。
+
+更深刻的见解来自于 S3D 对**时间箭头（Time Arrow）**的诊断实验。作者通过将输入视频的帧序列倒放，测试模型精度的衰减幅度：
+
+$$
+\begin{array}{l|c|c|c}
+\hline
+\text{数据集} & \text{正向播放 (\%)} & \text{倒向播放 (\%)} & \text{精度变化} \\
+\hline
+\text{Kinetics-400} & 71.1 & 71.1 & 0.0 \\
+\text{Something-Something v1} & 45.8 & 15.2 & -30.6 \\
+\hline
+\end{array}
+$$
+
+这一组对照极为精彩：在 Kinetics-400 上，将视频完全倒放对分类精度竟然毫无影响（正放倒放均为 71.1%），这说明 Kinetics 很大程度上是一个单帧外观起主导作用的 " 场景识别 " 数据集；而在强调动作时序逻辑的 Something-Something 数据集上，倒放导致 Top-1 准确率从 45.8% 断崖式跌落至 15.2%。这意味着，视频时序建模的评测必须严格区分数据集类型，脱离 Something-Something 去谈深层时序推理的优劣是脱靶的。
+
+需要注明第三处**证据审计**：
+
+在 S3D 的消融中，作者将 Inception 模块中的分支时序覆盖从原版的部分分支扩展到了全部分支，这一改动带来了 78.4% 到 78.9% 的性能跃升。原论文对此一笔带过，这导致 S3D 宣称的时空可分离增益中，有约 0.5 个百分点实际上来自于分支覆盖维度的拓宽，而非纯粹的分解收益。
+
+## 通道分离与交互量
+
+当时空维度的因子分解被充分挖掘之后，Tran 等人在 ICCV 2019 提出的 CSN（Channel-Separated Networks）将分解哲学推向了极致：**除了时空解耦，通道间的交互与时空邻域的交互是否也应当彻底分离？**
+
+在标准 3D 卷积中，每一个输出通道都需要对所有输入通道的时空立方体区域做加权求和，这包含了两种本质不同的运算：
+
+1. **通道内时空特征提取**（Local Feature Interaction）；
+2. **通道间信息交叉融合**（Cross-Channel Interaction）。
+
+CSN 给出了一个极其极简的架构约束：除了第一层外，网络中只允许存在两种卷积：
+
+- **$1 \times 1 \times 1$ 普通卷积**：参数量为 $C_{in} \cdot C_{out}$，专门负责跨通道的信息交互，完全不触碰时空邻域；
+- **$k \times k \times k$ 深度卷积（Depthwise 3D Conv）**：参数量为 $C \cdot k^3$，专门在单通道内部提取 3D 时空特征，通道之间互不干涉。
+
+为了定量描述网络的信息流动，CSN 定义了**通道交互量（Channel Interactions）**指标。若卷积层的分组数为 $G$，则每个通道内部可以发生交互的通道对数量为组合数 $\binom{C_{in}/G}{2}$，整个卷积层的总交互量为：
+
+$$
+\mathcal{I} = C_{out} \cdot \binom{C_{in}/G}{2} = C_{out} \cdot \frac{\frac{C_{in}}{G} \left( \frac{C_{in}}{G} - 1 \right)}{2} \tag{6}
+$$
+
+当采用深度卷积时（$G = C_{in}$），$\frac{C_{in}}{G} = 1$，代入式 $(6)$ 得到 $\mathcal{I} = 0$，即通道间完全解耦。
+
+基于此，CSN 构造了两种残差瓶颈单元：
+
+- **交互削减型（Interaction-Reduced CSN, ir-CSN）**：直接将 ResNet 瓶颈块中间的 $3 \times 3 \times 3$ 稠密卷积替换为深度可分离的 $3 \times 3 \times 3$ 卷积，任由通道交互量大幅下降；
+- **交互保留型（Interaction-Preserved CSN, ip-CSN）**：在采用深度 3D 卷积的同时，适度放宽首尾 $1 \times 1 \times 1$ 逐点卷积的通道宽度，将总通道交互量严格补回至标准 ResNeXt 骨干的基线水平。
+
+下图是原论文图 2：标准瓶颈块与两种分离块的对照，虚线框内为替换部分，中间为保留交互，右侧为削减交互。
+
+![标准与通道分离瓶颈块对照](https://arxiv.org/html/1904.02811v4/factorized_models.png)
+
+消融实验揭示了一个极具洞见的现象：在 26 层的小网络上，ir-CSN 的 Top-1 准确率相比基线下降了 2.9%，而 ip-CSN 仅微跌 0.7%；但当网络深度扩展到 50 层和 101 层时，ir-CSN 与 ip-CSN 同时实现了反超，分别超越标准 3D 基线 0.9% 与 1.4%。
+
+更耐人寻味的是训练曲线的对比：在相同的优化配置下，ip-CSN 在训练集上的收敛误差实际上高于标准 3D 卷积，但在验证集上的泛化精度却明显胜出。这与 R(2+1)D 的 " 双降 " 形成了鲜明对照——CSN 的增益并非来自优化变得更容易，而是通道分离操作对冗余的密集交互施加了强有力的**结构正则化**，有效遏制了 3D 网络的过拟合。下图是原论文图 5：101 层上两条训练误差曲线的对照，分离模型的训练误差更高而测试精度更高。
+
+![101 层训练误差曲线对照](https://arxiv.org/html/1904.02811v4/training_curve_csn101.png)
+
+最后，CSN 同样划出了分解的边界：如果进一步将深度 3D 卷积拆解为深度 2D 空间卷积加深度 1D 时间卷积（即在深度卷积上叠加时空分解），模型精度反而下跌了 0.6%。这表明时空与通道不能无底线地同时拆碎，式 $(6)$ 所示的通道交互量是维持深度网络判别能力的真正底线。
+
+## 实验与分析
+
+我们汇总四篇工作在 Kinetics-400 与 Sports-1M 上的代表性成果，考察因子分解路线在不同尺度下的性能兑现情况。
+
+下表给出了四种代表性方案在 Kinetics-400 验证集（RGB 模态）上的核心指标对照：
+
+$$
+\begin{array}{l|c|c|c|c}
+\hline
+\text{模型架构} & \text{骨干深度} & \text{参数量 (M)} & \text{计算量 (GFLOPs)} & \text{Top-1 (\%)} \\
+\hline
+\text{I3D (Inception-v1)} & \text{22 层} & 12.1 & 107.9 & 71.1 \\
+\text{S3D-G} & \text{22 层} & 8.8 & 66.4 & 72.2 \\
+\text{R(2+1)D (从零训练)} & \text{34 层} & 63.8 & 152.4 & 72.0 \\
+\text{ip-CSN-152 (Sports-1M 预训练)} & \text{152 层} & 32.8 & 108.8 & \mathbf{79.2} \\
+\hline
+\end{array}
+$$
+
+从表中的对照可以得出三点清晰结论：
+
+1. **S3D-G 相比 I3D 实现了完备的 Pareto 改进**：在参数量缩减 27%、计算量砍去近 40% 的同时，Top-1 准确率反而从 71.1% 提升至 72.2%。这确凿地证明了全三维卷积在浅层存在巨大的计算冗余，顶重分离结构能够以更低的开销换取更优的泛化表现；
+2. **同构分解全面取代异构混搭**：在 Sports-1M 数据集上，34 层的 R(2+1)D（57.0%）与 152 层的 CSN（75.5%）全面压制了 152 层的 P3D（47.9%），印证了结构规则一致性相比碎片化混搭在深层表征中的巨大优势；
+3. **CSN 确立了因子分解架构的扩展上限**：152 层的 ip-CSN 凭借通道解耦带来的强正则效应，在与 I3D 相当的计算开销下达到了 79.2% 的惊人准确率，证明了只要守住通道交互量的下界，超深层 3D CNN 依然具有极强的表征潜力。
+
+## 文章小结
+
+回顾时空因子分解的探索历程，我们可以把四篇工作的核心贡献凝练为三笔明白账：
+
+1. **时空拆分必然成立**：将 $k \times k \times k$ 拆解为 $1 \times k \times k$ 加 $k \times 1 \times 1$ 不仅打破了算力瓶颈，而且在固定参数量下通过插入额外的非线性激活层换来了更强的表征能力；
+2. **计算资源顶重分配**：底层保留 2D 特征提取、高层配置时序可分离 3D 卷积，是平衡计算预算与语义抽象的最优策略；
+3. **通道交互量是守门员**：通道与时空的解耦带来了优异的正则化效果，但过度分解会突破表达能力的容忍下限，必须通过通道交互量公式严格守住表达底线。
+
+在 3D CNN 视频理解的全局演进主线中，本篇所探讨的时空因子分解完成了从 " 粗暴膨胀 " 到 " 结构解耦 " 的关键过渡。串联起整个系列的五篇代表作逻辑如下：
+
+- [I3D](./i3d) 确立了 3D 膨胀与时空预训练的表征基准；
+- [时空因子分解（P3D / R(2+1)D / S3D / CSN）](./factorized-3d-cnns) 证明了时空解耦的高效性与深层顶重分配法则；
+- [SlowFast](./slowfast) 则进一步跳出单一流的均一采样框架，构建高帧率与低帧率异构双流网络；
+- [X3D](./x3d) 沿多维度协同缩放将因子分解网络的算力性价比推向极致；
+- [MoViNet](./movinet) 结合因果卷积与流式缓存完成了端侧实时部署的终极闭环。

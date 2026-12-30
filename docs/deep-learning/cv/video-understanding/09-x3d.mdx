@@ -1,0 +1,213 @@
+---
+sidebar_position: 10
+title: "X3D: Minimalist Efficient Spatiotemporal Scaling"
+description: "X3D: Progressively expanding a tiny 2D backbone into efficient 3D networks along six axes including time, space, width, and depth."
+---
+
+# 3D CNN Video Understanding (Part 4) — X3D: Minimalist Efficient Spatiotemporal Scaling
+
+> Series: 3D CNN Video Understanding (Part 4) — X3D
+> Paper: Christoph Feichtenhofer, X3D: Expanding Architectures for Efficient Video Recognition, CVPR 2020.
+> Links: [arXiv:2004.04730](https://arxiv.org/abs/2004.04730) | Code: [facebookresearch/SlowFast](https://github.com/facebookresearch/SlowFast)
+> Previous: [SlowFast: Dual-Rate Spatiotemporal Decoupling](./slowfast) | Next: [MoViNet: Streaming Spatiotemporal Architectures for Mobile](./movinet)
+
+Throughout the evolution of 2D image architectures, networks have typically expanded along a single geometric dimension at a time. VGG increased depth uniformly, Inception widened receptive fields within the same layer, ResNet pushed depth past a hundred layers via residual connections, and WideResNet traded depth for channel width to gain capacity. Each landmark architectural leap focused on exploring one axis.
+
+In 3D CNN video understanding, however, this progressive scaling tradition broke down. Across the representative models covered earlier in this series—from I3D, which inflates Inception spatial kernels directly along the time axis, to SlowFast, which branches from a ResNet skeleton—the dominant recipe inflated a mature, finalized 2D image classification backbone into 3D all at once. Core hyperparameters such as spatial resolution, channel width, network depth, and bottleneck expansion ratio were inherited directly from static image priors, never systematically optimized as degrees of freedom in a unified spatiotemporal coordinate system.
+
+This raises a central question: how should a video network's structure be designed to maximize parameter efficiency under compute constraints?
+
+## Problem Formulation
+
+To formalize network expansion, first identify the adjustable degrees of freedom in a 3D convolutional neural network. X3D decomposes structural scaling into six axes, each controlled by a corresponding expansion factor:
+
+- Sampling stride $\gamma_\tau$ controls the temporal frame sampling interval (numerically equal to the reciprocal of the sampling frame rate).
+- Temporal duration $\gamma_t$ controls the number of frames processed in a single forward pass. Physical clip duration equals $\gamma_t \cdot \gamma_\tau$, so $\gamma_t$ and $\gamma_\tau$ jointly determine the actual time span covered by a clip.
+- Spatial resolution $\gamma_s$ controls the spatial dimensions of the input video frames.
+- Global width $\gamma_w$ controls the global channel width of output feature maps across network stages.
+- Bottleneck width $\gamma_b$ controls the inner channel expansion ratio inside each residual block.
+- Stage depth $\gamma_d$ controls the number of residual blocks stacked within each stage.
+
+Figure 1 of the original paper depicts all six axes on a single cube.
+
+![Six expansion axes of X3D](/img/cv_img/video-understanding/x3d-figure-1-axes.png)
+
+Conventional engineering intuition for compute-constrained video classification favors reducing resolution while preserving channel width: shrink frames and sample sparsely, but keep wide channels to retain semantic capacity. Exploring these six dimensions leads X3D to a counterintuitive finding: networks with high spatiotemporal resolution and extremely narrow channels substantially outperform wide, shallow networks. The goal here is to derive and audit this search process along these axes, examine the engineering logic behind the expansion order, and explain why global channel width is repeatedly deferred.
+
+## Base Network
+
+Rather than pruning a large network or directly inflating an existing 2D backbone, X3D begins scaling from an ultra-lightweight single-frame base network called X2D.
+
+X2D takes an input of size $1 \times 112^2$ (a single $112 \times 112$ frame). Its single-clip compute is only $20.67\text{ M}$ FLOPs with $1.63\text{ M}$ parameters. For comparison, dual-pathway SlowFast models typically require tens to hundreds of GFLOPs; X2D uses approximately 0.0097% of a typical SlowFast configuration's compute. At that scale, it is far too small to serve directly as a practical video model.
+
+Topologically, X2D uses a ResNet-like residual structure paired with lightweight channel parameterization. Kernel sizes and channel counts at each stage are expressed as explicit functions of the expansion factors:
+
+| Stage | Kernels ($T \times S^2$, output channels) | Repeats |
+|---|---|---|
+| conv1 | $1\times 3^2,\, 3\times 1,\, 24\gamma_w$ | $\times 1$ |
+| res2 | $[1\times 1^2, 24\gamma_b\gamma_w;\ 3\times 3^2, 24\gamma_b\gamma_w;\ 1\times 1^2, 24\gamma_w]$ | $\times \gamma_d$ |
+| res3 | $[1\times 1^2, 48\gamma_b\gamma_w;\ 3\times 3^2, 48\gamma_b\gamma_w;\ 1\times 1^2, 48\gamma_w]$ | $\times 2\gamma_d$ |
+| res4 | $[1\times 1^2, 96\gamma_b\gamma_w;\ 3\times 3^2, 96\gamma_b\gamma_w;\ 1\times 1^2, 96\gamma_w]$ | $\times 5\gamma_d$ |
+| res5 | $[1\times 1^2, 192\gamma_b\gamma_w;\ 3\times 3^2, 192\gamma_b\gamma_w;\ 1\times 1^2, 192\gamma_w]$ | $\times 3\gamma_d$ |
+
+Two design details stand out from this parameterization:
+
+1. Inner bottleneck channels are jointly determined by $\gamma_b \gamma_w$, whereas residual input/output projection channels depend only on $\gamma_w$. Adjusting $\gamma_b$ changes only the internal bottleneck expansion ratio; adjusting $\gamma_w$ scales channel width across the entire network. The two play distinct roles in controlling compute and parameter count.
+2. The network performs zero temporal downsampling from start to finish. There is no temporal pooling and no temporal convolution with stride greater than 1. Feature tensors preserve the full frame count along the time axis until the final global spatiotemporal average pooling layer. This matches the Fast pathway design of SlowFast.
+
+This creates an instructive dual identity. In terms of input, X2D accepts only a single frame, acting as a pure "slow" image network. In terms of width, it starts with only 24 channels and performs no temporal downsampling, matching the skeleton of the SlowFast Fast pathway. This starting point sets up the subsequent evolution toward a high-frame-rate, narrow-channel architecture.
+
+## Six-Axis Operators
+
+To grow the network progressively from the tiny X2D base to larger models, define a single-step expansion operator for each degree of freedom. The design principle keeps the compute growth rate roughly equal across operators, targeting approximately a doubling of compute per step ($\hat{c} \approx 2$).
+
+| Axis | Meaning | Expansion Operator |
+| ------------- | ----- | ------------------------------------------------------------------------------------ |
+| $\gamma_\tau$ | Sampling stride | X-Fast: $\gamma_\tau \leftarrow 0.5\gamma_\tau$, $\gamma_t \leftarrow 2\gamma_t$ |
+| $\gamma_t$ | Temporal frames | X-Temporal: $\gamma_\tau \leftarrow 0.75\gamma_\tau$, $\gamma_t \leftarrow 2\gamma_t$ |
+| $\gamma_s$ | Spatial resolution | X-Spatial: $\gamma_s \leftarrow \sqrt{2}\,\gamma_s$ |
+| $\gamma_w$ | Global width | X-Width: $\gamma_w \leftarrow 2\gamma_w$ |
+| $\gamma_b$ | Bottleneck width | X-Bottleneck: $\gamma_b \leftarrow 2.25\gamma_b$ |
+| $\gamma_d$ | Stage depth | X-Depth: $\gamma_d \leftarrow 2.2\gamma_d$ |
+
+The distinction between X-Fast and X-Temporal is critical. X-Fast halves the sampling stride while doubling the frame count. Since physical duration equals frames multiplied by stride, the covered time span remains constant; X-Fast purely increases temporal sampling density (temporal resolution within a fixed window). X-Temporal multiplies the stride by 0.75 while doubling the frame count, extending physical duration by $1.5\times$ and raising frame rate by approximately $1.33\times$, expanding both temporal coverage and temporal resolution.
+
+Consequently, $\gamma_\tau$ and $\gamma_t$ are not strictly orthogonal dimensions. In real video data flow, sampling density and temporal span are coupled; modifying one requires recalibrating the other. This explains why grid-search frameworks borrowed from image classification cannot be applied mechanically to video networks.
+
+## Coordinate Descent
+
+With six expansion operators defined, the next problem is determining the order in which the network should grow.
+
+Let $X$ denote a network architecture, $J(X)$ its validation accuracy, and $C(X)$ its complexity cost. The paper uses FLOPs for $C$, though latency, parameter count, or memory footprint could also serve. Finding the optimal architecture under a compute budget $c$ is formulated as a constrained optimization problem:
+
+$$
+X^\ast = \operatorname*{arg\,max}_{Z:\,C(Z)=c} J(Z) \tag{1}
+$$
+
+Solving Equation (1) directly is intractable: evaluating $J(Z)$ for any multidimensional configuration $Z$ requires training a model to convergence on the target dataset, making combinatorial search prohibitively expensive.
+
+To approximate the solution cheaply, X3D uses greedy coordinate descent. Starting from $X_0 = \text{X2D}$, each iteration expands only one axis while holding the other five fixed. Each decision step therefore trains and evaluates only 6 candidate sub-models, selects the direction with the best accuracy-to-compute trade-off as the new base, and repeats until compute reaches or slightly exceeds the target budget $c$.
+
+Because each operator roughly doubles compute in discrete steps, forward expansion can overshoot the target FLOPs tier. X3D addresses this with backward contraction: if the forward pass crosses the budget, the last expansion step is linearly contracted so the final model lands exactly on the target boundary. Experiments show that when contracting after 7 forward expansion steps, contracting temporal frames $\gamma_t$ retains the highest accuracy.
+
+Coordinate descent is dramatically more economical than exhaustive search. Searching for X3D-XS requires only 5 forward iterations of 6 candidates each—30 small models total. Those candidates range between $0.04\text{ GFLOPs}$ and $0.60\text{ GFLOPs}$. Their combined training cost is equivalent to training a single medium model at $6 \times 1.17\text{ GFLOPs}$, reducing search compute by more than $25\times$ compared to training one large state-of-the-art network.
+
+By contrast, EfficientNet in 2D vision used a $k^d$ grid search over its initial configuration, and its MnasNet base evaluated roughly 8,000 models during neural architecture search. Video datasets such as Kinetics-400 contain $162.5\times$ more frames than ImageNet, making grid search infeasible. Greedy coordinate descent avoids combinatorial explosion and makes systematic video architecture search practical.
+
+## Expansion Order
+
+Figure 2 of the original paper records the actual forward expansion trajectory on Kinetics-400, plotting top-1 accuracy against compute with each step labeled by the expanded axis. The 10-step sequence proceeds as: bottleneck width $\gamma_b$ → sampling stride $\gamma_\tau$ → spatial resolution $\gamma_s$ → depth $\gamma_d$ → temporal frames $\gamma_t$ → temporal again ($\gamma_\tau$ and $\gamma_t$) → spatial again → spatial again → depth again. Global width $\gamma_w$ is not selected until after step 10. Two counterintuitive patterns emerge from this trajectory.
+
+![Progressive expansion trajectory of X3D on Kinetics-400](/img/cv_img/video-understanding/x3d-figure-2-expansion.png)
+
+First, the initial expansion step is not time, but inner bottleneck width $\gamma_b$.
+
+Before running the search, intuition suggests that moving from single-frame 2D images to 3D video should prioritize temporal dynamics immediately. The data contradicts that prior. At the initial $41.4\text{ M FLOPs}$ budget, expanding $\gamma_b$ raises Kinetics-400 top-1 accuracy to 55.0%, whereas increasing depth $\gamma_d$ reaches only 51.3%.
+
+The underlying mechanism is channel-wise convolution in the X2D base. Because intermediate bottleneck layers carry minimal parameter and compute cost, expanding $\gamma_b$ constructs an efficient inverted-residual expansion at negligible compute overhead, rapidly boosting single-frame nonlinear representational capacity. Only after this step does expanding the temporal axis from 1 frame to 2 frames become the highest-leverage move.
+
+Second, global channel width $\gamma_w$ is deferred until the very end.
+
+X2D already starts exceptionally narrow at 24 channels. Even from that baseline, coordinate descent spends nine iterations repeatedly increasing temporal span, frame rate, spatial resolution, and depth before ever widening the network globally. The resulting X3D models share the same geometric signature as the SlowFast Fast pathway: high spatiotemporal resolution and very narrow channels. Even X3D-XL, near the top of the family, reaches only 630 channels in its final stage—far below ResNet-101 video models with over 1,000 top-stage channels. In video understanding, global channel width ranks well below spatiotemporal resolution in priority.
+
+## Empirical Evidence
+
+To test whether these greedy-search conclusions hold up under rigorous scrutiny, examine four lines of experimental evidence.
+
+### Constant Parameters Across Compute
+
+The most direct test of "spatiotemporal resolution over channel width" is observing how far accuracy scales when parameter count stays frozen and only resolution changes. Table 2 of the original paper reports X3D performance across compute tiers:
+
+| Model | Complexity Tier | FLOPs (G) | Params (M) | top-1 (%) | top-5 (%) |
+|---|---|---|---|---|---|
+| X3D-XS | X-Small $\le 0.6$ | 0.60 | 3.76 | 68.6 | 87.9 |
+| X3D-S | Small $\le 2$ | 1.96 | 3.76 | 72.9 | 90.5 |
+| X3D-M | Medium $\le 5$ | 4.73 | 3.76 | 74.6 | 91.7 |
+| X3D-L | Large $\le 20$ | 18.37 | 6.08 | 76.8 | 92.5 |
+| X3D-XL | X-Large $\le 40$ | 35.84 | 11.0 | 78.4 | 93.6 |
+| X3D-XXL | XX-Large $\le 150$ | 143.5 | 20.3 | 80.0 | 94.5 |
+
+X3D-XS, X3D-S, and X3D-M all share the exact same parameter count: $3.76\text{ M}$. Their channel topology is identical; only input frame count and spatial resolution differ.
+
+Moving from XS to M increases compute from $0.60\text{ GFLOPs}$ to $4.73\text{ GFLOPs}$ (nearly $8\times$) without adding a single parameter, yet top-1 accuracy climbs from 68.6% to 74.6% (+6.0 percentage points). Parameter capacity and compute consumption are cleanly decoupled. In video tasks, sustained performance gains are driven by spatiotemporal resolution density rather than static weight count.
+
+### Architecture Attribution Control
+
+A fair objection when evaluating lightweight models is whether X3D's gains stem from six-axis coordinate descent or merely from modern mobile building blocks—depthwise separable convolutions, Squeeze-and-Excitation (SE) attention, and Swish activations.
+
+To isolate this variable, Table 7 of the original paper compares X3D against 3D EfficientNet (EfficientNet3D). EfficientNet3D uses the exact same mobile building blocks as X3D, but inherits scaling coefficients directly from EfficientNet's extensive ImageNet search.
+
+| Model | Val top-1 (%) | Single-clip FLOPs (G) | Params (M) |
+|---|---|---|---|
+| EfficientNet3D-B0 | 66.7 | 0.74 | 3.30 |
+| X3D-XS | 68.6 (+1.9) | 0.60 (−1.4) | 3.76 (+0.5) |
+| EfficientNet3D-B3 | 72.4 | 6.91 | 8.19 |
+| X3D-M | 74.6 (+2.2) | 4.73 (−2.2) | 3.76 (−4.4) |
+| EfficientNet3D-B4 | 74.5 | 23.80 | 12.16 |
+| X3D-L | 76.8 (+2.3) | 18.37 (−5.4) | 6.08 (−6.1) |
+
+The comparison is decisive. With identical building blocks, EfficientNet3D—using image-optimized scaling ratios—consistently trails X3D. Moreover, the gap widens with scale, growing from +1.9% at XS to +2.2% at M and +2.3% at L. Even scaling ratios exhaustively searched for image classification do not transfer cleanly to video. Intrinsic temporal continuity and dynamic redundancy require optimizing growth directly on video data. Achieving superior efficiency with a 30-model search budget validates the coordinate descent strategy itself.
+
+Note a minor internal discrepancy in the paper: Section 4.3 describes the X3D-M vs. EfficientNet3D-B3 gain as "+2.0% top-1", whereas Table 7 and the arithmetic difference give $74.6 - 72.4 = 2.2\%$. Treat Table 7 as authoritative.
+
+### Component Ablation Analysis
+
+If mobile building blocks do not explain the full advantage, what role does each component play? Appendix Table A.1 ablates X3D-S and X3D-XL component by component:
+
+| Variant | X3D-S top-1 (%) | X3D-XL top-1 (%) | Compute & Parameter Impact |
+|---|---|---|---|
+| Full baseline model | 72.9 | 78.4 | Standard reference |
+| Remove channel-wise conv, shrink bottleneck to match FLOPs | 68.9 (−4.0) | 76.0 (−2.4) | Severe capacity collapse at fixed FLOPs |
+| Remove channel-wise conv, keep bottleneck width | 73.2 (+0.3) | 79.2 (+0.8) | XL compute explodes 10× to 365.4G |
+| Replace Swish with ReLU | 72.0 (−0.9) | 78.0 (−0.4) | Baseline gain from smooth activation |
+| Remove SE attention | 71.3 (−1.6) | 77.1 (−1.3) | Feature recalibration under narrow channels |
+
+This ablation identifies the true role of channel-wise convolution: it is not primarily an accuracy-boosting module, but an extreme compute lever.
+
+Removing channel-wise convolution without shrinking channels nudges X3D-XL accuracy up by only 0.8%, while compute explodes $10.2\times$ from $35.84\text{ GFLOPs}$ to $365.4\text{ GFLOPs}$ and parameters jump from $11.0\text{ M}$ to $95.1\text{ M}$. Conversely, shrinking bottlenecks to hold FLOPs constant drops accuracy by 4.0% on X3D-S and 2.4% on X3D-XL.
+
+Stripping convolution FLOPs via channel-wise operations frees the compute budget to scale spatial resolution, frame count, and depth. Additionally, SE attention matters disproportionately in narrow-channel architectures: removing SE costs 1.3% on X3D-XL—far more than replacing Swish with ReLU (0.4%)—showing that explicit channel recalibration is essential when channel count is aggressively compressed.
+
+### Main Table Compute Audit
+
+Evaluating the full X3D family on Kinetics-400 under the standard 30-view protocol against heavyweight baselines (original paper Table 4):
+
+| Model | top-1 (%) | top-5 (%) | test (%) | GFLOPs×views | Params (M) |
+|---|---|---|---|---|---|
+| SlowFast 4×16 R50 | 75.6 | 92.1 | — | 36.1×30 | 34.4 |
+| X3D-M | 76.0 | 92.3 | 82.9 | 6.2×30 | 3.8 |
+| ip-CSN-152 | 77.8 | 92.8 | — | 109×30 | 32.8 |
+| X3D-L | 77.5 | 92.9 | 83.8 | 24.8×30 | 6.1 |
+| SlowFast 8×8 R101 | 77.9 | 93.2 | 84.2 | 106×30 | 53.7 |
+| SlowFast 8×8 R101+NL | 78.7 | 93.5 | 84.9 | 116×30 | 59.9 |
+| X3D-XL | 79.1 | 93.9 | 85.3 | 48.4×30 | 11.0 |
+| SlowFast 16×8 R101+NL | 79.8 | 93.9 | 85.7 | 234×30 | 59.9 |
+| X3D-XXL | 80.4 | 94.6 | 86.7 | 194.1×30 | 20.3 |
+
+Two claims in the original paper merit arithmetic auditing.
+
+First, the abstract's claim of "$4.8\times$ less compute and $5.5\times$ fewer parameters" compared to prior state of the art refers to X3D-XL versus SlowFast 16×8 R101+NL:
+
+$$
+\frac{234\text{ GFLOPs}}{48.4\text{ GFLOPs}} \approx 4.83\times, \qquad \frac{59.9\text{ M}}{11.0\text{ M}} \approx 5.45\times \tag{2}
+$$
+
+Both ratios round cleanly to $4.8\times$ and $5.5\times$.
+
+Second, Section 4.2 states that X3D-M saves "$4.7\times$ FLOPs" relative to SlowFast 4×16 R50 on Kinetics-400. Table 4 gives the actual ratio as $36.1 / 6.2 \approx 5.82\times$. Later, in the Kinetics-600 text, the authors cite the correct $5.8\times$ figure for the same pair. The $4.7\times$ figure in the K400 prose likely conflates SlowFast with Oct-I3D+NL ($28.9\text{ GFLOPs} / 6.2\text{ GFLOPs} = 4.66 \approx 4.7\times$). Meanwhile, the parameter reduction ratio ($34.4 / 3.8 \approx 9.05\times$, or $9.1\times$) matches SlowFast exactly. Rely on the raw table values when reading the paper.
+
+## Summary
+
+X3D's core contribution extends beyond releasing a family of efficient weights: it establishes a data- and optimization-driven paradigm for video architecture scaling.
+
+Transferring structural growth decisions from "time-first" manual intuition to greedy coordinate descent reveals a distinct trajectory: expand residual bottleneck width before introducing the temporal axis, and defer global channel width as long as possible.
+
+This points to a clear structural principle. Video semantics carry substantial spatial and temporal redundancy, while fine-grained motion boundaries and dynamic trajectories demand high spatiotemporal resolution. Under tight compute budgets, allocating capacity to frame rate and spatial resolution—while constraining parameters and FLOPs through narrow channels and channel-wise convolution—yields the strongest efficiency regime.
+
+This conclusion converges with the Fast pathway design of SlowFast (Part 3 of this series). Two independent lines of research arrived at the same "high spatiotemporal resolution, ultra-narrow channels" geometry, indicating an intrinsic property of efficient 3D convolutional video modeling rather than a tuning artifact.
+
+## Related Notes
+
+- Previous mechanism: SlowFast core mechanisms and dual-pathway design
+- Full reading notes and audit: X3D paper reading notes
+- Next: [MoViNet: Streaming Spatiotemporal Architectures for Mobile](./movinet)

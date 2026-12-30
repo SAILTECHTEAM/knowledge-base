@@ -1,0 +1,89 @@
+---
+sidebar_position: 2
+title: "TSN: Temporal Segment Sampling"
+description: "Temporal Segment Networks: modeling long-range temporal information at constant compute cost through segment-based sparse sampling and video-level consensus."
+---
+
+# 2D CNN Video Understanding Series (1) TSN: Temporal Segment Sampling
+
+> Series: 2D CNN Video Understanding Series (1) TSN
+> Paper: Wang et al., *Temporal Segment Networks: Towards Good Practices for Deep Action Recognition*, ECCV 2016.
+
+The core challenge in video action recognition is capturing long-range temporal information under limited computational resources. Early deep learning approaches faced a dilemma: sampling a single frame or a very short clip kept compute low, but often misclassified actions due to local occlusion or incomplete action phases; densely sampling every frame across an entire video caused compute to grow linearly with video duration, making long videos impractical. Proposed in 2016, TSN (Temporal Segment Networks) demonstrated that this trade-off is unnecessary. Through segment-based sparse sampling and video-level consensus, TSN covers the full temporal span of a video while keeping computational cost constant.
+
+## Architecture Design
+
+TSN builds on the classic Two-Stream architecture: the Spatial Stream processes a single RGB frame to capture appearance and scene semantics, while the Temporal Stream processes stacked optical flow frames to capture instantaneous motion and displacement details.
+
+To cover the full video without significantly increasing compute, TSN divides the input video $V$ into $K$ non-overlapping temporal segments $\{S_1, S_2, \dots, S_K\}$. During training, the model randomly samples one snippet (a single RGB frame or a stack of consecutive optical flow frames) from each segment $S_k$. During inference, samples are taken uniformly from the center of each segment.
+
+Figure 1 from the original paper illustrates the pipeline: the video is split evenly into $K$ segments, one short snippet is sampled per segment, a weight-shared ConvNet produces class scores, and segmental consensus yields the video-level prediction. Spatial and temporal stream predictions are fused at the end.
+
+![TSN segment-based sparse sampling and video-level consensus](https://ar5iv.labs.arxiv.org/html/1608.00859/assets/pipeline.png)
+
+Let the backbone network (BN-Inception in the original paper) be denoted by $\mathcal{F}(\cdot; \boldsymbol{\theta})$, shared across all segments. For the snippet $T_k$ sampled from segment $S_k$, forward propagation produces unnormalized class score logits $\boldsymbol{s}_k = \mathcal{F}(T_k; \boldsymbol{\theta}) \in \mathbb{R}^C$. TSN then applies a segmental consensus function $\mathcal{G}$ to aggregate the $K$ segment scores into a video-level representation:
+
+$$
+\boldsymbol{v} = \mathcal{G}(\boldsymbol{s}_1, \boldsymbol{s}_2, \dots, \boldsymbol{s}_K)
+$$
+
+The final class probabilities are computed by applying Softmax to the video-level consensus $\boldsymbol{v}$:
+
+$$
+P(y=c \mid V) = \frac{\exp(v_c)}{\sum_{j=1}^C \exp(v_j)}
+$$
+
+The cross-entropy loss is defined directly on these video-level probabilities:
+
+$$
+\mathcal{L}(y, \boldsymbol{v}) = -\sum_{c=1}^C y_c \left( v_c - \log \sum_{j=1}^C \exp(v_j) \right)
+$$
+
+where $y_c$ is the one-hot encoded ground-truth label.
+
+During backpropagation, gradients flow uniformly from the global consensus $\boldsymbol{v}$ back into each segment branch. With a small number of segments (typically $K=3$ in practice), every training or inference pass requires only $K$ forward passes regardless of video length, reducing computational complexity from $\mathcal{O}(T)$ to $\mathcal{O}(K)$.
+
+## Training Practices
+
+Training deep networks from scratch on small-scale video datasets such as UCF101 and HMDB51 leads to severe overfitting. TSN introduced a set of training practices that became standard across subsequent action recognition work:
+
+- **Cross-modality Pre-training**: The RGB stream loads ImageNet pre-trained weights directly, whereas the temporal stream takes multi-channel optical flow (typically 5 or 10 stacked flow pairs, i.e., 10 or 20 channels). TSN linearly rescales optical flow values into $[0, 255]$ to match the RGB range, averages the ImageNet pre-trained first-layer convolution weights across the input channel dimension, and replicates the result across all optical flow input channels.
+- **Partial Batch Normalization (Partial BN)**: Memory constraints force small batch sizes in video training, making real-time BN mean and variance estimates unstable. During fine-tuning, TSN updates running statistics only for the first BN layer and freezes the mean and variance of all remaining BN layers at their ImageNet values, leaving only the affine parameters trainable.
+- **Stronger Regularization**: Higher dropout rates are applied after global average pooling and before the fully connected classification layer—0.8 for the spatial stream and 0.7 for the temporal stream—to suppress overfitting on limited video data.
+- **Data Augmentation**: Multi-region cropping (corners and center) is combined with multi-scale random resizing (selecting input dimensions from 256, 224, 192, and 168) and aspect-ratio jittering.
+
+## Experimental Analysis
+
+The paper conducts systematic ablations over input modalities, backbone depth, and aggregation strategies.
+
+For input modalities, the authors evaluate RGB, RGB difference, optical flow, and warped optical flow (compensated for camera motion). The standard RGB + optical flow combination remains the most effective. Although RGB difference is fast to compute, it provides coarse representations with high-frequency artifacts, and concatenating it with optical flow degrades accuracy. Warped optical flow requires homography estimation to remove background motion, adding substantial preprocessing complexity for negligible accuracy gains.
+
+For backbones and training components, upgrading from shallow networks (such as Clarifai) to BN-Inception with cross-modality pre-training raises accuracy from 72.7% to above 90.0%. Table 5 breaks down the marginal contribution of each technique: the baseline two-stream network achieves 90.0%; adding cross-modality pre-training increases accuracy to 91.5%; adding Partial BN reaches 92.0%; and applying TSN sparse sampling with consensus loss brings it to 93.5%. Final two-stream fusion achieves 94.2% on UCF101 and 69.4% on HMDB51.
+
+For the segmental consensus function $\mathcal{G}$, the paper compares average pooling, weighted average, and max pooling:
+
+$$
+\begin{array}{c|c}
+\hline
+\text{Consensus Function} & \text{UCF101 Accuracy} \\
+\hline
+\text{Average Pooling} & \mathbf{93.5\%} \\
+\text{Weighted Average} & 92.4\% \\
+\text{Max Pooling} & 91.6\% \\
+\hline
+\end{array}
+$$
+
+Intuitively, a learnable weighted average might be expected to outperform equal-weight averaging, yet it drops accuracy by 1.1%. A weighted average assigns fixed parameters to the early, middle, and late segments of a video; in trimmed action clips, key action moments occur at highly variable timestamps, causing learned temporal weights to overfit to dataset timing biases. Equal-weight averaging acts as a natural regularizer.
+
+## The Temporal Gap
+
+While TSN is computationally efficient, its design exposes a structural limitation: averaging discards all temporal order.
+
+Because segment scores are averaged at the top of the network, TSN is strictly a late-fusion method. Reversing the segment order produces the exact same class probabilities. Furthermore, segments do not interact during shallow or deep feature extraction. For actions that depend on strict temporal order—such as "picking up a cup" versus "putting down a cup"—or actions where the discriminative moment lasts only a few frames amid static background, uniform averaging dilutes the signal and causes misclassification.
+
+This gap defines the central question for subsequent video action recognition architectures: how to introduce lightweight temporal interaction into intermediate and shallow layers while preserving TSN's sparse efficiency. Following this trajectory, the next article on [TRN](./trn) restores ordering via top-level relational reasoning, while [TSM](./tsm) pushes temporal interaction inside the 2D convolutional backbone. The progression is incremental: TSN trades order for sparse efficiency, TRN recovers order with top-level relations, and TSM embeds temporal interaction into the 2D backbone via channel shifting.
+
+## Summary
+
+TSN resolves the high computational cost of long-video processing with a simple architecture. Segment-based sparse sampling and weight-shared forward passes break the linear scaling of dense frame-by-frame computation, while cross-modality pre-training and Partial BN address the difficulty of training deep models on small video datasets. The "orderless averaging" gap it leaves behind is addressed by the next two articles in this series: [TRN](./trn) restores temporal order through top-level relational reasoning, and [TSM](./tsm) moves temporal interaction directly into the 2D convolutional backbone with a zero-FLOP channel shift operation.

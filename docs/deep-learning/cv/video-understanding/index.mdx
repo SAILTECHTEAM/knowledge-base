@@ -1,0 +1,53 @@
+---
+sidebar_position: 1
+title: "Overview"
+description: "A structured guide to CNN-based video understanding: 2D temporal modeling (TSN, TRN, TSM, GSM, TDN), 3D spatiotemporal architectures (I3D, P3D, R(2+1)D, S3D, SlowFast, X3D, MoViNet), and benchmarks and metrics."
+---
+
+# Overview
+
+Video understanding extends image recognition with a temporal dimension. Adding time turns a 3D input tensor $(C, H, W)$ into a 4D spatiotemporal tensor $(C, T, H, W)$, forcing every architecture to trade off three competing objectives: capturing long-range temporal context, modeling fine-grained frame-to-frame motion, and keeping compute and memory tractable for real-world deployment.
+
+This series traces the evolution of CNN-based video recognition across two paradigms, followed by a reference sheet of core tasks, datasets, and evaluation metrics.
+
+## Series Map
+
+### Part 1: 2D CNN Temporal Modeling
+
+Adapts mature 2D image backbones to video with minimal extra compute:
+
+- [TSN: Temporal Segment Networks](./tsn) — sparse segment sampling and video-level consensus to span full videos at $\mathcal{O}(K)$ cost.
+- [TRN: Temporal Relation Networks](./trn) — multi-scale ordered temporal relation reasoning over sparse frame features.
+- [TSM: Temporal Shift Module](./tsm) — zero-parameter channel shifting along the temporal axis, partial shift, residual placement, and online streaming inference.
+- [GSM: Gate-Shift Module](./gsm) — learnable spatiotemporal gating and grouped bidirectional channel shifts.
+- [TDN: Temporal Difference Networks](./tdn) — explicit short-term and long-term temporal differences for motion modeling.
+
+### Part 2: 3D CNN Spatiotemporal Architectures
+
+Models space and time jointly with 3D kernels and resolves the resulting compute, overfitting, and streaming constraints:
+
+- [I3D: Inflated 3D ConvNet](./i3d) — deriving the 2D-to-3D weight inflation rule from the static-video fixed point, receptive-field cadence, and Kinetics-400 pretraining.
+- [Spatiotemporal Factorization: P3D, R(2+1)D, and S3D](./factorized-3d-cnns) — decomposing 3D convolution into spatial and temporal operations, top-heavy versus bottom-heavy backbones, and channel separation (CSN).
+- [SlowFast Networks](./slowfast) — dual-pathway temporal decoupling between a slow high-channel semantic stream and a fast low-channel motion stream.
+- [X3D: Expanding Architectures for Efficient Video Recognition](./x3d) — progressive expansion along six orthogonal axes from a minimal 2D backbone to efficient 3D networks.
+- [MoViNet: Mobile Video Networks](./movinet) — NAS-designed mobile 3D architectures with causal convolutions and Stream Buffers for constant-memory online inference.
+
+### Reference
+
+- [Benchmarks and Metrics](./benchmarks-and-metrics) — task definitions (action classification, temporal action localization, spatiotemporal action detection), major datasets, and evaluation metrics.
+
+## Learning Path
+
+| Article | Core Question | Key Mechanism |
+| :--- | :--- | :--- |
+| [TSN](./tsn) | How to cover an entire video at constant cost? | Sparse segment sampling and consensus |
+| [TRN](./trn) | How to recover temporal order above 2D features? | Multi-scale ordered relation MLPs |
+| [TSM](./tsm) | How to mix frames with zero extra parameters? | Partial residual temporal channel shift |
+| [GSM](./gsm) | How to let the network choose what to shift? | Learnable spatiotemporal gating |
+| [TDN](./tdn) | How to encode motion explicitly without optical flow? | Short- and long-term feature differences |
+| [I3D](./i3d) | How to lift ImageNet 2D weights into 3D? | Static-video fixed-point inflation |
+| [P3D / R(2+1)D / S3D](./factorized-3d-cnns) | How to cut 3D conv cost without losing capacity? | Spatiotemporal and channel factorization |
+| [SlowFast](./slowfast) | Should semantics and motion share the same frame rate? | Dual-rate pathways with lateral fusion |
+| [X3D](./x3d) | How to scale a video CNN systematically? | Six-axis progressive expansion |
+| [MoViNet](./movinet) | How to run 3D CNNs on long or live streams? | Causal convs and Stream Buffers |
+| [Benchmarks and Metrics](./benchmarks-and-metrics) | How are video models evaluated across tasks? | Datasets and Top-k / tIoU / mAP metrics |
