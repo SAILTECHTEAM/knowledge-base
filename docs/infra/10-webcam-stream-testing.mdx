@@ -1,0 +1,332 @@
+---
+sidebar_position: 10
+title: Automated Testing of Webcam and RTSP Streams
+description: Use onvifsim, Toxiproxy, and MediaMTX to turn camera and network failures into repeatable automated tests.
+---
+
+# Automated Testing of Webcam and RTSP Streams
+
+Applications that ingest camera video fail in repetitive ways: a camera stops sending frames but keeps the TCP connection open, a PoE switch drops a camera for fifteen seconds, a cheap firmware advertises a stream URL on the wrong port, or a USB webcam is unplugged mid-recording. These failures are easy to describe and hard to reproduce on demand. A single camera on a desk behaves well, so the bugs that reach users come from devices and networks that are not on the desk.
+
+This guide describes a layered approach to testing stream ingestion without relying on physical cameras. It covers the tooling, the failure modes each tool can reproduce, and the assertions that make the tests meaningful.
+
+## Why Manual Camera Testing Fails
+
+Manual testing with a real camera has three problems:
+
+- **The failure is rare.** Unplugging a camera at the right moment, or waiting for a Wi-Fi dropout, is not a repeatable test step.
+- **The failure is ambiguous.** A frozen preview can mean a dead camera, a stalled decoder, a full buffer, or a renderer that stopped repainting. Without a controlled injection point, the cause is guesswork.
+- **The failure is remembered, not recorded.** A bug found by unplugging a cable is usually fixed without a regression test, because nobody can replay the cable pull in CI.
+
+Fault injection turns each of these into a fixture: a camera simulator exposes the misbehavior as a switch, a TCP proxy injects the network condition, and the test asserts the application's observable response.
+
+## Three Layers of Test Doubles
+
+The tools are not interchangeable. They operate at different layers, and mixing them up produces tests that pass for the wrong reason.
+
+| Layer | Test double | Reproduces | What the application sees |
+| :--- | :--- | :--- | :--- |
+| Protocol and device | `onvifsim` | A camera with firmware quirks: wrong ports, broken SDP, periodic teardown, frozen video | A real ONVIF device and an RTSP URL |
+| Network | `Toxiproxy` | Latency, bandwidth limits, packet loss, half-open connections, resets | A normal RTSP/TCP connection over a bad link |
+| Local device | `v4l2loopback` (with `ffmpeg`, `pyvirtualcam`, or `vcam`) | A USB webcam: unplug, freeze, black frames, device disappearance | A `/dev/videoN` capture node |
+| Content | MediaMTX with `ffmpeg` | A deterministic video source with a burned-in clock | A looping RTSP stream |
+
+```mermaid
+flowchart LR
+    subgraph doubles[Test doubles]
+        O[onvifsim<br/>ONVIF and RTSP]
+        T[Toxiproxy<br/>TCP proxy]
+        V[v4l2loopback<br/>/dev/videoN]
+        M[MediaMTX and ffmpeg<br/>deterministic clip]
+    end
+    A[Application under test]
+    O -- RTSP over TCP --> T -- RTSP over TCP --> A
+    M -. video source .-> O
+    V -- V4L2 --> A
+    P[pytest] -- control API --> O
+    P -- HTTP API --> T
+```
+
+Test one layer at a time. A packet-loss test should not also change the camera's firmware behavior, and a camera-quirk test should not sit behind a proxy that adds 500 ms of latency.
+
+## Simulating the Camera with onvifsim
+
+[onvifsim](https://github.com/mrtian2016/onvifsim) is a self-contained ONVIF camera simulator. It implements WS-Discovery, ONVIF services, RTSP streaming, snapshots, PTZ, events, and talkback, and adds 90 fault-injection switches that reproduce observed firmware behavior. It runs as a GUI or headless, and the headless mode exposes a REST control API for test scripts.
+
+:::caution[Project maturity]
+onvifsim is young: version 0.1.0, first released in September 2026. Pin the version, verify the container image before relying on it, and keep the test suite able to fall back to a plain RTSP server if the simulator is unavailable.
+:::
+
+Start a single well-behaved camera in headless mode:
+
+```bash title="Start onvifsim"
+onvifsim --headless --cameras 1 --preset generic \
+  --bind 127.0.0.1 --no-discovery \
+  --http-port 18000 --rtsp-port 18554 --control-port 19000
+```
+
+The default endpoints are HTTP `8000`, RTSP `8554`, and control API `9000`. When several cameras run in port mode, both service ports increment per camera. The default device credentials are `admin` / `admin123`.
+
+### Control API
+
+The control API is the part test code uses. The most relevant endpoints are:
+
+- `GET /api/cameras` lists cameras with their runtime status, sessions, and stream URIs.
+- `PATCH /api/cameras/{id}` changes quirks. Quirk updates merge, so disabling one requires an explicit `false`.
+- `POST /api/cameras/{id}/offline?seconds=N` closes all listening ports for N seconds, which tests reconnection.
+- `GET /api/cameras/{id}/sessions` shows active RTSP sessions, which makes "did the client actually disconnect" observable.
+- `GET /api/log` streams structured logs over SSE, including the quirk responsible for a response.
+
+```bash title="Inject a mid-stream failure"
+# Tear down every RTSP session every 20 seconds.
+curl -s -X PATCH http://127.0.0.1:19000/api/cameras/cam1 \
+  -H 'Content-Type: application/json' \
+  -d '{"quirks":{"rtsp.periodic_teardown":{"enabled":true,"params":{"seconds":20}}}}'
+
+# Close the camera's ports for 15 seconds, then reopen them.
+curl -s -X POST 'http://127.0.0.1:19000/api/cameras/cam1/offline?seconds=15'
+```
+
+For stream handling, the useful quirks fall into a few groups:
+
+| Failure to reproduce | Quirk |
+| :--- | :--- |
+| Camera closes the session on its own | `rtsp.periodic_teardown` |
+| TCP stays open but frames freeze or go black | `rtsp.video_freeze`, `rtsp.video_black` |
+| Packet loss, timestamp jumps, missing RTCP | `rtsp.rtp_packet_loss`, `rtsp.rtp_timestamp_jump`, `rtsp.no_rtcp` |
+| Bandwidth below the stream bitrate | `transport.rtp_rate_limit` |
+| Session limit reached | `rtsp.max_sessions` (returns `453 Not Enough Bandwidth`) |
+| Handshake violations | `rtsp.setup_no_session_header`, `rtsp.sdp_no_rtpmap` |
+| Device reboots or disappears | `transport.system_reboot_real`, `transport.random_dropout` |
+
+:::tip[Use only the RTSP half]
+An application that accepts a stream URL and does not implement ONVIF discovery can still use onvifsim as an RTSP server with quirks. Skip WS-Discovery and the SOAP services; connect directly to the stream URL. This keeps the test setup small and avoids the discovery networking described below.
+:::
+
+### Discovery and Containers
+
+WS-Discovery uses UDP multicast on port 3702. Docker bridge networking does not forward multicast, so a containerized simulator can be reached only when the client is told the IP and port explicitly. Giving each camera its own address requires a macvlan network, which works only on a Linux host; Docker Desktop on macOS and Windows cannot reach the physical LAN through macvlan. For most stream-ingestion tests, disabling discovery and configuring the URL directly is simpler and sufficient.
+
+## Simulating the Network with Toxiproxy
+
+[Toxiproxy](https://github.com/Shopify/toxiproxy) is a programmable TCP proxy. A test creates a proxy that listens on a local port and forwards to the camera, then attaches toxics to that proxy to change latency, bandwidth, or connection behavior. All control happens over an HTTP API on port `8474`.
+
+The critical constraint is that Toxiproxy proxies TCP only. RTSP clients may negotiate RTP over UDP, in which case the media packets bypass the proxy and the injected packet loss or bandwidth limit has no effect. Force RTP over the RTSP TCP connection (interleaved mode) on the client:
+
+```bash title="Force RTSP over TCP"
+ffplay -rtsp_transport tcp rtsp://127.0.0.1:18554/profile1
+ffprobe -rtsp_transport tcp rtsp://127.0.0.1:18554/profile1
+```
+
+In PyAV, pass the option explicitly:
+
+```python title="PyAV input options"
+container = av.open(
+    url,
+    options={"rtsp_transport": "tcp"},
+    timeout=(10.0, 10.0),
+)
+```
+
+```bash title="Create a proxy and add toxics"
+toxiproxy-cli create -l 127.0.0.1:19554 -u 127.0.0.1:18554 camera_rtsp
+toxiproxy-cli toxic add -t latency -a latency=1500 -a jitter=300 camera_rtsp
+toxiproxy-cli toxic add -t bandwidth -a rate=256 camera_rtsp
+toxiproxy-cli toxic add -t timeout -a timeout=0 camera_rtsp
+```
+
+The useful toxics for stream testing are:
+
+| Toxic | Effect | Typical test |
+| :--- | :--- | :--- |
+| `latency` | Delays data by `latency` ± `jitter` milliseconds | Slow handshake, delayed frames |
+| `bandwidth` | Caps throughput in KB/s | Stream below required bitrate |
+| `timeout` | Drops data; with `timeout=0` the connection stays open but silent | Half-open stream, idle timeout |
+| `reset_peer` | Sends a TCP reset | Camera process crash, cable pull |
+| `limit_data` | Closes the connection after N bytes | Mid-stream disconnect |
+| `packet_loss` | Drops a fraction of chunks, optionally with burst correlation | Flaky Wi-Fi, decode errors |
+
+Toxics are directional. The default is `downstream`, from camera to client. A slow handshake needs latency on both directions, because the RTSP request also has to travel upstream.
+
+A small Python wrapper keeps tests readable without adding an unmaintained client library:
+
+```python title="toxiproxy.py"
+import httpx
+
+
+class Toxiproxy:
+    def __init__(self, base_url: str = "http://127.0.0.1:8474") -> None:
+        self.http = httpx.Client(base_url=base_url, timeout=5)
+
+    def create(self, name: str, listen: str, upstream: str) -> None:
+        self.http.post("/proxies", json={
+            "name": name,
+            "listen": listen,
+            "upstream": upstream,
+            "enabled": True,
+        }).raise_for_status()
+
+    def toxic(self, name: str, toxic_type: str, **attributes) -> None:
+        self.http.post(f"/proxies/{name}/toxics", json={
+            "type": toxic_type,
+            "attributes": attributes,
+        }).raise_for_status()
+
+    def disable(self, name: str) -> None:
+        self.http.post(f"/proxies/{name}", json={"enabled": False}).raise_for_status()
+
+    def enable(self, name: str) -> None:
+        self.http.post(f"/proxies/{name}", json={"enabled": True}).raise_for_status()
+
+    def reset(self) -> None:
+        self.http.post("/reset").raise_for_status()
+```
+
+Use ports outside the ephemeral range (32768–61000 on Linux) for proxies and simulators; otherwise a random outbound connection can occupy the port before the test starts.
+
+## Making the Video Deterministic
+
+A simulator is useful for protocol behavior, but its embedded clips are fixed. Tests that measure latency, freeze detection, or frame ordering benefit from content with a visible clock and frame counter.
+
+The [Dummy-RTSP](https://github.com/charkaoui007/Dummy-RTSP) repository is a common compose recipe: an RTSP server plus one `ffmpeg` container per stream, looping a local file. Treat it as a recipe rather than a dependency. It closely mirrors [Fake-RTSP-Stream](https://github.com/insight-platform/Fake-RTSP-Stream), does not declare a license, uses an obsolete RTSP server image, and one of its sample streams downloads video from the public internet.
+
+A smaller and more controllable setup uses MediaMTX and a locally generated clip:
+
+```bash title="Generate a clip with a burned-in clock"
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 60 \
+  -vf "drawtext=text='%{pts\\:hms} f=%{n}':fontsize=48:fontcolor=white:box=1:boxcolor=black@0.6:x=20:y=20" \
+  -c:v libx264 -pix_fmt yuv420p -g 30 -bf 0 clip.mp4
+```
+
+```bash title="Publish it as a looping RTSP stream"
+docker run --rm -p 8554:8554 bluenviron/mediamtx
+ffmpeg -re -stream_loop -1 -i clip.mp4 -c copy -f rtsp rtsp://127.0.0.1:8554/test
+```
+
+A keyframe every second (`-g 30`) makes recovery after packet loss easy to observe, and `-bf 0` avoids reordering effects that complicate frame-order assertions.
+
+## Testing the Local Webcam Path
+
+Network streams are only half of the problem. Applications that accept a USB webcam read from a V4L2 device, and that path fails differently. A loopback device created by `v4l2loopback` can be fed by `ffmpeg`, `pyvirtualcam`, or a dedicated producer such as [vcam](https://github.com/ArchDityaa/vcam).
+
+```bash title="Create a virtual webcam"
+sudo modprobe v4l2loopback \
+  video_nr=10 card_label="Virtual Camera" exclusive_caps=1 max_buffers=4
+
+ffmpeg -re -stream_loop -1 -i clip.mp4 \
+  -pix_fmt yuv420p -f v4l2 /dev/video10
+```
+
+The important detail is that "the webcam stopped" has several distinct meanings at the device layer:
+
+| Action | Device state | What the application observes |
+| :--- | :--- | :--- |
+| Stop the producer | Node still exists | Reads block or return no frames after the last buffered frame |
+| Pause the producer | Node still exists | The same frame keeps arriving, or no new frames arrive, depending on the producer |
+| Producer outputs black frames | Node still exists | Valid frames with no content |
+| Remove the kernel module | Node disappears | Open or read fails with a device error |
+
+These cases should be tested separately. A black-frame stream is not a disconnected camera, and treating it as one hides a real class of bug.
+
+## A Test Matrix That Catches Real Bugs
+
+The matrix below maps observable symptoms to injection points and expected behavior. Adapt the expected behavior to the application; the injection side stays the same.
+
+| Symptom | Injection | Expected behavior |
+| :--- | :--- | :--- |
+| Camera offline for 15 seconds | onvifsim `offline?seconds=15`, or disable the Toxiproxy proxy | The source leaves the connected state within the configured timeout; the last frame is not presented as new |
+| TCP alive, no frames | Toxiproxy `timeout` with `timeout=0`, or `rtsp.video_freeze` | The application detects a stall even though the socket is open |
+| Periodic session teardown | `rtsp.periodic_teardown` | The reader ends cleanly and a new connection gets a new session identity |
+| Slow handshake | `latency` on both streams | The open attempt fails within the open timeout instead of hanging forever |
+| Bandwidth below bitrate | `bandwidth rate=256` | Frames arrive late, memory stays bounded, and recording does not silently stop |
+| Packet loss | `rtsp.rtp_packet_loss`, Toxiproxy `packet_loss` | Decode errors are handled without corrupt frames entering downstream evidence |
+| Timestamp jump | `rtsp.rtp_timestamp_jump` | The application starts a new clock epoch and does not compare across it |
+| Session limit | `rtsp.max_sessions` set to 2, open a third stream | The third source fails cleanly; the first two are unaffected |
+| Camera reboot | `transport.system_reboot_real` | Disconnect and recovery are both observed; the new session is distinct |
+| USB device disappears | `rmmod v4l2loopback` | Open or read fails with a clear error and no leaked file descriptors |
+
+## Designing the Assertions
+
+Good stream tests assert observable behavior, not log strings or internal counters.
+
+- **Lifecycle.** Assert the transition into and out of the connected state, and how long it took relative to the configured timeout.
+- **Session identity.** A reconnect must produce a new stream session identifier. Reusing the old one hides stale frames from the previous connection.
+- **Timing provenance.** A backward timestamp jump must increase a clock epoch or otherwise mark the stream as discontinuous. Frames from different epochs must not be compared.
+- **Resources.** After a failure, the reader thread, decoder, recorder, and buffers are released. A file-descriptor count is a cheap regression check.
+- **Evidence semantics.** A gap or an unknown interval must stay a gap. A failed stream must not be recorded as evidence that nothing was present, and a frozen frame must not become fresh evidence.
+
+A minimal fixture that starts the simulator and routes the stream through a proxy looks like this:
+
+```python title="conftest.py (excerpt)"
+import socket
+import subprocess
+import time
+
+import httpx
+import pytest
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture(scope="session")
+def camera():
+    http_port, rtsp_port, control_port = free_port(), free_port(), free_port()
+    process = subprocess.Popen(
+        [
+            "onvifsim", "--headless", "--cameras", "1", "--preset", "generic",
+            "--bind", "127.0.0.1", "--no-discovery",
+            "--http-port", str(http_port),
+            "--rtsp-port", str(rtsp_port),
+            "--control-port", str(control_port),
+        ],
+        start_new_session=True,
+    )
+    control = httpx.Client(base_url=f"http://127.0.0.1:{control_port}", timeout=5)
+
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            control.get("/api/cameras").raise_for_status()
+            break
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+    camera = control.get("/api/cameras").json()[0]
+    yield control, camera, rtsp_port
+
+    control.close()
+    process.terminate()
+    process.wait(timeout=10)
+```
+
+Build the stream URL from the real `rtspPort` and the profile's stream path, not from the advertised `streamUris`: several quirks deliberately poison the advertised host, port, and credentials to reproduce broken firmware.
+
+## Running It in CI
+
+- **Poll for readiness.** Wait for the control API and for a probe of the stream to succeed; fixed sleeps create flaky tests on slow runners.
+- **Clean up.** Call Toxiproxy's `POST /reset`, delete proxies, delete cameras, and terminate process groups. A leftover proxy on a shared port breaks the next run.
+- **Avoid shared ports.** Run tests serially, or give every parallel worker its own control, RTSP, proxy, and API ports.
+- **Pin versions.** Simulators and proxies change behavior between releases; pin the image tag or binary version in the test setup.
+- **Expect privilege differences.** Loading `v4l2loopback` needs root and a kernel module. Either use a self-hosted runner, or mark device tests as skipped when the module is unavailable.
+- **Capture evidence.** On failure, attach the simulator's recent log stream, the proxy configuration, and the application's source status to the test report. Reproducing the failure later is much harder than recording it once.
+
+## Limits
+
+A simulator is not a camera. onvifsim reproduces observed firmware behavior, but it cannot prove interoperability with every device, and its own implementation may contain assumptions that real clients do not share. Toxiproxy changes the TCP link, not the camera's application logic, and it cannot proxy UDP media unless the client is forced to use TCP. V4L2 behavior also depends on the driver and the producer, so the same "unplug" action can surface as a read error, a stall, or a black frame.
+
+Use these tools to make failure handling deterministic and reviewable. Keep a small number of real-device tests for the cases where hardware behavior is the thing under test.
+
+## References
+
+- [onvifsim](https://github.com/mrtian2016/onvifsim) — control API and fault-injection documentation in `docs/`
+- [Toxiproxy](https://github.com/Shopify/toxiproxy) — toxics and HTTP API
+- [MediaMTX](https://github.com/bluenviron/mediamtx) — RTSP/WebRTC/RTMP server
+- [Fake-RTSP-Stream](https://github.com/insight-platform/Fake-RTSP-Stream) and [Dummy-RTSP](https://github.com/charkaoui007/Dummy-RTSP) — compose recipes for file-backed RTSP streams
+- [v4l2loopback](https://github.com/umlaeute/v4l2loopback) — virtual Video4Linux devices
+- [pyvirtualcam](https://github.com/letmaik/pyvirtualcam) and [vcam](https://github.com/ArchDityaa/vcam) — producers for virtual webcams

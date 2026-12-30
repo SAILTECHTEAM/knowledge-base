@@ -1,0 +1,332 @@
+---
+sidebar_position: 10
+title: 攝像頭與 RTSP 流的自動化測試
+description: 使用 onvifsim、Toxiproxy 和 MediaMTX 將攝像頭與網絡故障轉化為可重複的自動化測試。
+---
+
+# 攝像頭與 RTSP 流的自動化測試
+
+接入攝像頭視頻流的應用程序常常會遇到一些重複出現的故障：攝像頭停止發送視頻幀但保持 TCP 連接不斷開、PoE 交換機導致攝像頭斷連 15 秒、劣質固件在錯誤的端口上通告視頻流 URL，或者 USB 攝像頭在錄製過程中被拔出。這些故障很容易描述，但極難按需復現。桌面上的一台物理攝像頭表現通常很正常，因此暴露給用户的 bug 往往來自於那些不在桌面上的設備和網絡環境。
+
+本指南介紹了一種無需依賴物理攝像頭、分層測試視頻流接入的方法。內容涵蓋相關工具、各工具可復現的故障模式，以及確保測試具備實際意義的斷言設計。
+
+## 為什麼手動攝像頭測試會失效
+
+使用真實攝像頭進行手動測試存在三個問題：
+
+- **故障發生概率低。** 在恰當的時機拔掉攝像頭線纜，或是等待 Wi-Fi 偶發性斷連，並不是可重複的測試步驟。
+- **故障原因模稜兩可。** 預覽畫面凍結可能意味着攝像頭宕機、解碼器卡頓、緩衝區已滿，或者渲染器停止了重繪。如果沒有受控的注入點，根本原因只能靠猜測。
+- **故障往往只靠記憶，未被記錄。** 通過拔線發現的 bug 通常在修復後沒有迴歸測試，因為沒人能在 CI 中重演拔線操作。
+
+故障注入將這些情況全部轉化為測試夾具（fixture）：攝像頭模擬器將異常行為暴露為一個開關，TCP 代理注入網絡異常狀況，而測試用例則斷言應用程序的可觀測響應。
+
+## 三層測試替身
+
+這些工具之間不可互相替代。它們工作在不同層級，混用會導致測試因錯誤的原因而通過。
+
+| 層級 | 測試替身 | 復現場景 | 應用程序視角 |
+| :--- | :--- | :--- | :--- |
+| 協議與設備層 | `onvifsim` | 具有固件異常行為的攝像頭：端口錯誤、損壞的 SDP、週期性拆除、畫面凍結 | 真實的 ONVIF 設備與 RTSP URL |
+| 網絡層 | `Toxiproxy` | 延遲、帶寬限制、丟包、半開連接、重置 | 經過劣質鏈路傳輸的正常 RTSP/TCP 連接 |
+| 本地設備層 | `v4l2loopback`（配合 `ffmpeg`、`pyvirtualcam` 或 `vcam`） | USB 攝像頭：拔出、凍結、黑幀、設備消失 | `/dev/videoN` 採集節點 |
+| 內容層 | MediaMTX 配合 `ffmpeg` | 帶有燒錄時鐘的確定性視頻源 | 循環播放的 RTSP 流 |
+
+```mermaid
+flowchart LR
+    subgraph doubles[測試替身]
+        O[onvifsim<br/>ONVIF 與 RTSP]
+        T[Toxiproxy<br/>TCP 代理]
+        V[v4l2loopback<br/>/dev/videoN]
+        M[MediaMTX 與 ffmpeg<br/>確定性視頻片段]
+    end
+    A[待測應用程序]
+    O -- RTSP over TCP --> T -- RTSP over TCP --> A
+    M -. 視頻源 .-> O
+    V -- V4L2 --> A
+    P[pytest] -- 控制 API --> O
+    P -- HTTP API --> T
+```
+
+每次只測試一個層級。丟包測試不應該同時改變攝像頭的固件行為，而攝像頭異常行為測試也不應該放在增加 500 ms 延遲的代理之後。
+
+## 使用 onvifsim 模擬攝像頭
+
+[onvifsim](https://github.com/mrtian2016/onvifsim) 是一個自包含的 ONVIF 攝像頭模擬器。它實現了 WS-Discovery、ONVIF 服務、RTSP 流傳輸、快照、PTZ、事件和對講功能，並增加了 90 個故障注入開關，可復現實際觀測到的固件行為。它既能以 GUI 形式運行，也支持無頭（headless）模式，並且無頭模式為測試腳本提供了 REST 控制 API。
+
+:::caution[項目成熟度]
+onvifsim 較為年輕：版本為 0.1.0，於 2026 年 9 月首次發佈。請鎖定版本，在投入使用前驗證容器鏡像，並確保測試套件在模擬器不可用時能夠回退到普通 RTSP 服務器。
+:::
+
+以無頭模式啓動單個運行正常的攝像頭：
+
+```bash title="啓動 onvifsim"
+onvifsim --headless --cameras 1 --preset generic \
+  --bind 127.0.0.1 --no-discovery \
+  --http-port 18000 --rtsp-port 18554 --control-port 19000
+```
+
+默認端點為 HTTP `8000`、RTSP `8554` 以及控制 API `9000`。當多個攝像頭以端口模式運行時，每個攝像頭的兩個服務端口都會依次遞增。默認設備憑據為 `admin` / `admin123`。
+
+### 控制 API
+
+控制 API 是測試代碼交互的核心部分。最相關的端點包括：
+
+- `GET /api/cameras`：列出攝像頭及其運行時狀態、會話和流 URI。
+- `PATCH /api/cameras/{id}`：修改 quirk。Quirk 的更新採用合併方式，因此禁用某個選項需要顯式傳入 `false`。
+- `POST /api/cameras/{id}/offline?seconds=N`：關閉所有監聽端口 N 秒，用於測試重連邏輯。
+- `GET /api/cameras/{id}/sessions`：顯示活躍的 RTSP 會話，使“客户端是否真正斷開連接”變得可觀測。
+- `GET /api/log`：通過 SSE 流式傳輸結構化日誌，包含觸發特定響應的對應 quirk。
+
+```bash title="注入流傳輸中斷故障"
+# 每 20 秒拆除一次所有 RTSP 會話。
+curl -s -X PATCH http://127.0.0.1:19000/api/cameras/cam1 \
+  -H 'Content-Type: application/json' \
+  -d '{"quirks":{"rtsp.periodic_teardown":{"enabled":true,"params":{"seconds":20}}}}'
+
+# 關閉攝像頭端口 15 秒，然後重新打開。
+curl -s -X POST 'http://127.0.0.1:19000/api/cameras/cam1/offline?seconds=15'
+```
+
+對於視頻流處理，實用的 quirk 可劃分為以下幾組：
+
+| 待復現故障 | Quirk |
+| :--- | :--- |
+| 攝像頭自行關閉會話 | `rtsp.periodic_teardown` |
+| TCP 保持打開但視頻幀凍結或黑屏 | `rtsp.video_freeze`、`rtsp.video_black` |
+| 丟包、時間戳跳變、RTCP 缺失 | `rtsp.rtp_packet_loss`、`rtsp.rtp_timestamp_jump`、`rtsp.no_rtcp` |
+| 帶寬低於流碼率 | `transport.rtp_rate_limit` |
+| 達到會話數上限 | `rtsp.max_sessions`（返回 `453 Not Enough Bandwidth`） |
+| 握手協議違規 | `rtsp.setup_no_session_header`、`rtsp.sdp_no_rtpmap` |
+| 設備重啓或消失 | `transport.system_reboot_real`、`transport.random_dropout` |
+
+:::tip[僅使用 RTSP 部分]
+如果應用程序只需接收流 URL 且未實現 ONVIF 發現協議，仍然可以將 onvifsim 作為帶有 quirk 功能的 RTSP 服務器使用。跳過 WS-Discovery 和 SOAP 服務，直接連接流 URL。這樣可以保持測試環境輕量，並避免下文所述的發現網絡問題。
+:::
+
+### 發現機制與容器
+
+WS-Discovery 使用端口 3702 上的 UDP 組播。Docker 橋接網絡默認不轉發組播，因此只有顯式告知客户端 IP 和端口時，才能訪問容器化的模擬器。為每個攝像頭分配獨立地址需要使用 macvlan 網絡，但這僅在 Linux 宿主機上有效；macOS 和 Windows 上的 Docker Desktop 無法通過 macvlan 訪問物理局域網。對於大多數視頻流接入測試，禁用發現協議並直接配置 URL 更加簡單且已足夠。
+
+## 使用 Toxiproxy 模擬網絡
+
+[Toxiproxy](https://github.com/Shopify/toxiproxy) 是一個可編程的 TCP 代理。測試用例創建一個監聽本地端口並轉發到攝像頭的代理，然後將 toxic 掛載到該代理上，以改變延遲、帶寬或連接行為。所有控制均通過端口 `8474` 上的 HTTP API 完成。
+
+關鍵限制在於 Toxiproxy 僅支持 TCP 代理。RTSP 客户端可能會協商使用基於 UDP 的 RTP，此時媒體數據包會繞過代理，注入的丟包或帶寬限制將失效。必須在客户端強制使用基於 RTSP TCP 連接的 RTP（交錯模式，interleaved mode）：
+
+```bash title="強制基於 TCP 的 RTSP"
+ffplay -rtsp_transport tcp rtsp://127.0.0.1:18554/profile1
+ffprobe -rtsp_transport tcp rtsp://127.0.0.1:18554/profile1
+```
+
+在 PyAV 中，顯式傳遞該選項：
+
+```python title="PyAV 輸入選項"
+container = av.open(
+    url,
+    options={"rtsp_transport": "tcp"},
+    timeout=(10.0, 10.0),
+)
+```
+
+```bash title="創建代理並添加 toxic"
+toxiproxy-cli create -l 127.0.0.1:19554 -u 127.0.0.1:18554 camera_rtsp
+toxiproxy-cli toxic add -t latency -a latency=1500 -a jitter=300 camera_rtsp
+toxiproxy-cli toxic add -t bandwidth -a rate=256 camera_rtsp
+toxiproxy-cli toxic add -t timeout -a timeout=0 camera_rtsp
+```
+
+用於視頻流測試的常用 toxic 包括：
+
+| Toxic | 效果 | 典型測試場景 |
+| :--- | :--- | :--- |
+| `latency` | 延遲數據傳輸 `latency` ± `jitter` 毫秒 | 慢握手、延遲幀 |
+| `bandwidth` | 限制吞吐量（單位：KB/s） | 碼流低於所需比特率 |
+| `timeout` | 丟棄數據；設置 `timeout=0` 時連接保持打開但無數據傳輸 | 半開流、空閒超時 |
+| `reset_peer` | 發送 TCP 重置報文 | 攝像頭進程崩潰、拔掉網線 |
+| `limit_data` | 傳輸 N 字節後關閉連接 | 流傳輸中途中斷 |
+| `packet_loss` | 丟棄一定比例的數據塊，可選突發相關性配置 | 弱 Wi-Fi、解碼錯誤 |
+
+Toxic 具有方向性。默認為 `downstream`（下游），即從攝像頭到客户端。慢握手測試需要在兩個方向上均設置延遲，因為 RTSP 請求同樣需要向上遊傳輸。
+
+編寫一個簡短的 Python 包裝類可以保持測試代碼可讀，且無需引入缺乏維護的客户端庫：
+
+```python title="toxiproxy.py"
+import httpx
+
+
+class Toxiproxy:
+    def __init__(self, base_url: str = "http://127.0.0.1:8474") -> None:
+        self.http = httpx.Client(base_url=base_url, timeout=5)
+
+    def create(self, name: str, listen: str, upstream: str) -> None:
+        self.http.post("/proxies", json={
+            "name": name,
+            "listen": listen,
+            "upstream": upstream,
+            "enabled": True,
+        }).raise_for_status()
+
+    def toxic(self, name: str, toxic_type: str, **attributes) -> None:
+        self.http.post(f"/proxies/{name}/toxics", json={
+            "type": toxic_type,
+            "attributes": attributes,
+        }).raise_for_status()
+
+    def disable(self, name: str) -> None:
+        self.http.post(f"/proxies/{name}", json={"enabled": False}).raise_for_status()
+
+    def enable(self, name: str) -> None:
+        self.http.post(f"/proxies/{name}", json={"enabled": True}).raise_for_status()
+
+    def reset(self) -> None:
+        self.http.post("/reset").raise_for_status()
+```
+
+代理和模擬器應使用臨時端口範圍之外的端口（Linux 上為 32768–61000）；否則隨機出站連接可能會在測試啓動前佔用該端口。
+
+## 讓視頻具備確定性
+
+模擬器對測試協議行為非常有用，但其內嵌的視頻片段是固定的。對於測量延遲、凍結檢測或幀順序的測試，使用帶有可見時鐘和幀計數器的視頻內容會更加有效。
+
+[Dummy-RTSP](https://github.com/charkaoui007/Dummy-RTSP) 倉庫提供了一種常見的 Docker Compose 方案：一個 RTSP 服務器加上每個流對應一個 `ffmpeg` 容器，循環播放本地文件。但建議將其作為參考配方而非依賴項。它與 [Fake-RTSP-Stream](https://github.com/insight-platform/Fake-RTSP-Stream) 高度相似，未聲明許可證，使用了已過時的 RTSP 服務器鏡像，並且其中一個示例流會從公網下載視頻。
+
+更輕量且更可控的方案是使用 MediaMTX 配合本地生成的視頻片段：
+
+```bash title="生成帶有燒錄時鐘的視頻片段"
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 60 \
+  -vf "drawtext=text='%{pts\\:hms} f=%{n}':fontsize=48:fontcolor=white:box=1:boxcolor=black@0.6:x=20:y=20" \
+  -c:v libx264 -pix_fmt yuv420p -g 30 -bf 0 clip.mp4
+```
+
+```bash title="將其作為循環 RTSP 流發佈"
+docker run --rm -p 8554:8554 bluenviron/mediamtx
+ffmpeg -re -stream_loop -1 -i clip.mp4 -c copy -f rtsp rtsp://127.0.0.1:8554/test
+```
+
+每秒一個關鍵幀（`-g 30`）使得丟包後的恢復過程易於觀察，而 `-bf 0` 避免了使幀序斷言複雜化的重排序效應。
+
+## 測試本地攝像頭路徑
+
+網絡流只佔問題的一半。接入 USB 攝像頭的應用程序會從 V4L2 設備讀取數據，該路徑的失效方式有所不同。由 `v4l2loopback` 創建的環回設備可以通過 `ffmpeg`、`pyvirtualcam` 或專用生產者（如 [vcam](https://github.com/ArchDityaa/vcam)）進行推流。
+
+```bash title="創建虛擬攝像頭"
+sudo modprobe v4l2loopback \
+  video_nr=10 card_label="Virtual Camera" exclusive_caps=1 max_buffers=4
+
+ffmpeg -re -stream_loop -1 -i clip.mp4 \
+  -pix_fmt yuv420p -f v4l2 /dev/video10
+```
+
+關鍵細節在於，在設備層，“攝像頭停止”具有幾種不同的含義：
+
+| 操作 | 設備狀態 | 應用程序觀察到的現象 |
+| :--- | :--- | :--- |
+| 停止生產者 | 節點仍然存在 | 讀取阻塞，或在讀完最後一個緩衝幀後不再返回任何幀 |
+| 暫停生產者 | 節點仍然存在 | 持續收到同一幀，或不再收到新幀（取決於生產者實現） |
+| 生產者輸出黑幀 | 節點仍然存在 | 格式有效但無實際內容的幀 |
+| 卸載內核模塊 | 節點消失 | 打開或讀取失敗並返回設備錯誤 |
+
+這些情況應分別測試。黑幀流並不等同於斷開連接的攝像頭，將其混為一談會掩蓋一整類實際 bug。
+
+## 捕獲真實 Bug 的測試矩陣
+
+下表將可觀測症狀映射到注入點及預期行為。應根據具體應用程序調整預期行為；注入端保持不變。
+
+| 症狀 | 注入方式 | 預期行為 |
+| :--- | :--- | :--- |
+| 攝像頭離線 15 秒 | onvifsim `offline?seconds=15`，或禁用 Toxiproxy 代理 | 數據源在配置的超時時間內離開已連接狀態；最後一幀不會被當作新幀呈現 |
+| TCP 連接正常，但無視頻幀 | Toxiproxy `timeout` 且 `timeout=0`，或 `rtsp.video_freeze` | 儘管套接字保持打開，應用程序仍能檢測到停頓 |
+| 週期性會話拆除 | `rtsp.periodic_teardown` | 讀取器正常終止，且新連接獲得新的會話標識 |
+| 慢握手 | 在兩個方向的流上注入 `latency` | 打開嘗試在超時時間內失敗，而不是無限掛起 |
+| 帶寬低於碼率 | `bandwidth rate=256` | 視頻幀延遲到達，內存保持有界，且錄製不會靜默停止 |
+| 丟包 | `rtsp.rtp_packet_loss`、Toxiproxy `packet_loss` | 解碼錯誤得到處理，損壞的幀不會進入下游證據鏈 |
+| 時間戳跳變 | `rtsp.rtp_timestamp_jump` | 應用程序啓動新的時鐘紀元，且不跨紀元進行比對 |
+| 會話數達到上限 | `rtsp.max_sessions` 設置為 2，打開第三路流 | 第三路源正常失敗；前兩路不受影響 |
+| 攝像頭重啓 | `transport.system_reboot_real` | 均能觀測到斷開連接與恢復過程；新會話具有獨立標識 |
+| USB 設備消失 | `rmmod v4l2loopback` | 打開或讀取失敗並返回明確錯誤，且無文件描述符泄漏 |
+
+## 設計斷言
+
+高質量的流測試斷言的是可觀測行為，而非日誌字符串或內部計數器。
+
+- **生命週期。** 斷言進入和退出連接狀態的狀態轉換，以及相對於配置超時所耗費的時間。
+- **會話標識。** 重新連接必須生成新的流會話標識符。複用舊標識符會掩蓋來自上一連接的過時幀。
+- **時間溯源。** 時間戳向後跳變必須遞增時鐘紀元，或以其他方式將流標記為不連續。不得對比來自不同紀元的幀。
+- **資源管理。** 發生故障後，讀取線程、解碼器、錄製器和緩衝區均應釋放。文件描述符計數是一種成本極低的迴歸檢查手段。
+- **證據語義。** 間隙或未知區間必須保持為間隙。故障流不能被記錄為“現場沒有任何東西”的證據，凍結幀也不能當作新證據。
+
+啓動模擬器並通過代理路由流的最小 fixture 如下所示：
+
+```python title="conftest.py（節選）"
+import socket
+import subprocess
+import time
+
+import httpx
+import pytest
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture(scope="session")
+def camera():
+    http_port, rtsp_port, control_port = free_port(), free_port(), free_port()
+    process = subprocess.Popen(
+        [
+            "onvifsim", "--headless", "--cameras", "1", "--preset", "generic",
+            "--bind", "127.0.0.1", "--no-discovery",
+            "--http-port", str(http_port),
+            "--rtsp-port", str(rtsp_port),
+            "--control-port", str(control_port),
+        ],
+        start_new_session=True,
+    )
+    control = httpx.Client(base_url=f"http://127.0.0.1:{control_port}", timeout=5)
+
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            control.get("/api/cameras").raise_for_status()
+            break
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+    camera = control.get("/api/cameras").json()[0]
+    yield control, camera, rtsp_port
+
+    control.close()
+    process.terminate()
+    process.wait(timeout=10)
+```
+
+依據實際的 `rtspPort` 和 profile 的流路徑構建流 URL，而不要依賴通告的 `streamUris`：許多 quirk 會故意篡改通告的主機、端口和憑據，以復現損壞固件的行為。
+
+## 在 CI 中運行
+
+- **輪詢就緒狀態。** 等待控制 API 就緒並通過探測驗證視頻流正常；固定的休眠時間會導致在較慢的 runner 上產生不穩定的測試（flaky tests）。
+- **清理資源。** 調用 Toxiproxy 的 `POST /reset`、刪除代理、刪除攝像頭並終止進程組。共享端口上殘留的代理會破壞下一次運行。
+- **避免共享端口。** 串行運行測試，或者為每個並行 worker 分配獨立的控制、RTSP、代理和 API 端口。
+- **鎖定版本。** 模擬器和代理的行為可能會隨版本發佈而發生變化；在測試環境中鎖定鏡像標籤或二進制文件版本。
+- **注意權限差異。** 加載 `v4l2loopback` 需要 root 權限和內核模塊。可以使用自託管 runner，或者在模塊不可用時將設備測試標記為跳過（skip）。
+- **捕獲證據。** 測試失敗時，將模擬器的最近日誌流、代理配置以及應用程序的數據源狀態附加到測試報告中。事後復現故障遠比一次性記錄下來要困難得多。
+
+## 侷限性
+
+模擬器並不是真正的攝像頭。onvifsim 復現了已觀測到的固件行為，但無法證明與所有設備的互操作性，並且其自身實現可能包含真實客户端並不認同的假設。Toxiproxy 改變的是 TCP 鏈路，而不是攝像頭的應用邏輯，並且除非強制客户端使用 TCP，否則它無法代理 UDP 媒體流。V4L2 的行為同樣取決於驅動程序和生產者，因此相同的“拔出”動作可能會表現為讀取錯誤、停頓或黑幀。
+
+使用這些工具可以使故障處理具有確定性並便於審查。針對需要測試硬件行為本身的場景，保留少量真實設備測試。
+
+## 參考資料
+
+- [onvifsim](https://github.com/mrtian2016/onvifsim) — 控制 API 與 `docs/` 中的故障注入文檔
+- [Toxiproxy](https://github.com/Shopify/toxiproxy) — toxic 與 HTTP API
+- [MediaMTX](https://github.com/bluenviron/mediamtx) — RTSP/WebRTC/RTMP 服務器
+- [Fake-RTSP-Stream](https://github.com/insight-platform/Fake-RTSP-Stream) 與 [Dummy-RTSP](https://github.com/charkaoui007/Dummy-RTSP) — 基於文件的 RTSP 流 Compose 配方
+- [v4l2loopback](https://github.com/umlaeute/v4l2loopback) — 虛擬 Video4Linux 設備
+- [pyvirtualcam](https://github.com/letmaik/pyvirtualcam) 與 [vcam](https://github.com/ArchDityaa/vcam) — 虛擬攝像頭生產者
