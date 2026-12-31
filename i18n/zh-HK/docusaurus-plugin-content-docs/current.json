@@ -147,6 +147,22 @@
     "message": "YOLO 系列解析",
     "description": "The label for category 'Analyzing the YOLO Series' in sidebar 'tutorialSidebar'"
   },
+  "sidebar.tutorialSidebar.category.Fundamentals of Deep Learning": {
+    "message": "深度學習基礎",
+    "description": "The label for category 'Fundamentals of Deep Learning' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Convolutional Neural Networks": {
+    "message": "卷積神經網路",
+    "description": "The label for category 'Convolutional Neural Networks' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Loss Functions": {
+    "message": "損失函數",
+    "description": "The label for category 'Loss Functions' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Model Files": {
+    "message": "模型文件",
+    "description": "The label for category 'Model Files' in sidebar 'tutorialSidebar'"
+  },
   "sidebar.tutorialSidebar.category.Analyzing the DETR Series": {
     "message": "DETR 系列解析",
     "description": "The label for category 'Analyzing the DETR Series' in sidebar 'tutorialSidebar'"

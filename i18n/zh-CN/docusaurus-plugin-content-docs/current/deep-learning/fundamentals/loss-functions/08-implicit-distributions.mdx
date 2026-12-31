@@ -1,0 +1,392 @@
+---
+sidebar_position: 9
+title: "无显式似然时的分布比较"
+description: "WGAN、得分匹配与流匹配：在似然不可写时比较分布。"
+---
+
+# 无显式似然时的分布比较
+
+在第七篇中，无论是直接优化负对数似然，还是推导变分自编码器的证据下界（ELBO），推导成立的前提始终是：**我们能够显式写出条件发射概率密度 $p_\theta(x \mid z)$ 的解析表达式**。
+
+本篇面对的则是**隐式概率分布生成建模**任务：输入是从简单先验（如高斯分布 $z \sim \mathcal{N}(0, I)$）中抽取的隐变量，模型是一个确定性生成网络 $x = G_\theta(z)$。在追求高分辨率与复杂纹理的视觉合成任务中，第七篇的前提遭遇了彻底的瓦解：
+
+- 如果强迫网络输出高斯分布的均值与方差，欧氏重构损失在面对多模态高频纹理时倾向于对所有可能的像素配置取加权平均，导致生成的画面普遍缺乏锐度、严重模糊；
+- 如果引入深层非线性神经网络直接作为生成变换 $x = G_\theta(z)$，该过程所隐含的诱导概率分布 $p_\theta(x)$ 是一种**隐式概率分布**（Implicit Distribution）——我们能以极快的速度从中并行采样生成图像，却无法写出它的显式解析密度，也无法解析计算高维配分常数与变分证据下界。
+
+当显式似然完全不可得时，我们无法沿用任何基于 $\log p_\theta(x)$ 的经典损失公式。此时，损失函数必须解决一个更为抽象的数学命题：**在两个只能够从中抽取样本、但均写不出显式密度公式的高维概率分布 $p_{\mathrm{data}}$ 与 $p_\theta$ 之间，如何定义并计算它们之间的几何差异？**
+
+攻克隐式分布比较存在两条宏观思路，本篇的展开线索由此确立：
+
+1. **判别对抗路线**（8.1–8.2 节）：依然试图比较两个分布本身，但放弃解析积分，引入一个可学习的评判函数（Critic）作为变分代理。从标准 GAN 的 JS 散度饱和出发，推导出基于最优输运的 **Wasserstein 距离（WGAN）** 及其 Lipschitz 连续性约束；
+2. **得分匹配路线**（8.3 节）：干脆放弃比较分布本身，转而比较对数密度的空间矢量梯度场（Score）。通过空间求导直接消除未知配分常数，再借助分部积分消去未知数据得分，最终通过**去噪得分匹配（DSM）** 将高阶雅可比计算退化为单步高斯回归，并由朗之万动力学打通从向量场到采样生成的闭环；
+3. **两条路线的收束与评价边界**（8.4–8.5 节）：横向对比两者的优化机制与代价权衡，并揭示无显式似然优化中“损失数值与生成质量解耦”的工程现实。
+
+## 隐式分布比较：判别对抗与生成对抗网络（GAN）
+
+在生成对抗网络（Generative Adversarial Networks, GAN, Goodfellow 等人，2014）中，算法放弃了对真实似然的估计，转而确立了一个全新的比较原则：**引入一个可学习的辅助判别网络（Critic / 判别器 $D_\phi$），让其负责在样本空间中捕捉真实数据与生成数据之间的统计反差；生成器 $G_\theta$ 则朝着削弱这一反差的方向更新。**
+
+在这个双人博弈框架中，必须清晰界定判别器的本质定位：**Critic 输出的标量数值，根本不是为了解决某个实际业务分类任务中的“类别判定准确率”，它在数学上仅仅是两个高维连续分布差异度量函数的动态可微代理（Surrogate）。**
+
+理解这一代理机制的关键在于其通用的变分结构。很多高维概率分布之间的统计散度或几何距离，在数学上均可表达为对某一函数族 $\mathcal{F}$ 取期望差的上确界：
+
+$$
+\mathcal{D}(P_r, P_g) = \sup_{f \in \mathcal{F}} \Big( \mathbb{E}_{x \sim P_r}[T_1(f(x))] - \mathbb{E}_{x \sim P_g}[T_2(f(x))] \Big)
+$$
+
+当我们用深度神经网络 $f_\phi$ 来参数化测试函数 $f$ 时，求上确界的操作就转化为了对判别网络参数 $\phi$ 的梯度上升优化；随后生成器 $G_\theta$ 通过极小化这一代理差异来更新参数。函数族 $\mathcal{F}$ 的约束条件不同，对应的度量几何就完全不同：
+
+- 若限制函数输出在 $(0, 1)$ 区间并采用二元交叉熵目标，判别器的理论最优解直接挂钩真实分布与生成分布之间的 **Jensen-Shannon 散度（JS Divergence）**；
+- 若限制函数为 1-Lipschitz 连续函数并直接计算线性打分差，判别器的极大化目标则严格对偶于 **Wasserstein-1 距离**。
+
+在早期标准 GAN 中，判别器被赋予极小化二元交叉熵分类的任务：
+
+$$
+\min_G \max_D V(D, G) = \mathbb{E}_{x \sim P_r}[\log D(x)] + \mathbb{E}_{z \sim p(z)}[\log (1 - D(G(z)))]
+$$
+
+然而，这一基于分类概率目标的早期方案，在实际工程训练中表现出极端的脆弱性与梯度崩溃。理解这一失效的几何成因，直接揭示了为什么高维分布比较必须放弃分类散度、引入真正的几何度量。
+
+## WGAN：基于 Wasserstein 距离的度量
+
+:::info[核心速览：Wasserstein 对偶损失（WGAN Critic 目标）]
+- **定义**：$L_{\mathrm{Critic}} = -\big(\mathbb{E}_{x \sim P_r}[f_\phi(x)] - \mathbb{E}_{z \sim p(z)}[f_\phi(G_\theta(z))]\big)$。Critic $f_\phi$ 给每张图打一个实数分，目标是拉大真实图（来自 $P_r$）与生成图（来自生成器 $G_\theta$）的平均分之差；生成器的目标 $-\mathbb{E}_z[f_\phi(G_\theta(z))]$ 则是抬高自己样本的得分。两者交替优化。
+- **最优解**：要求 $f_\phi$ 是 1-Lipschitz 函数，即输入移动距离 $d$，分数最多变化 $d$。在这个约束下，上述分差的最大值严格等于两个分布之间的 $W_1$ 距离（推土机距离）：把生成分布搬运塑形为真实分布所需的最小几何功。Critic 训练充分时，生成器就是在缩小这个真实的几何度量。
+- **为什么这样设计**：真实图像与生成图像在高维空间中都紧密聚集在低维子流形上，两者几乎严格不重叠。标准 GAN 的判别器能以 100% 置信度将它们切开，对应的 JS 散度恒等于最大常数 $\log 2$，导致提供给生成器的梯度彻底消失。推土机距离在两堆质量完全不重叠时，数值仍平滑正比于它们在空间中的真实欧氏距离，因而能持续提供平滑的位移梯度。
+- **适用与边界**：用于无法写出解析密度的隐式生成模型。Lipschitz 约束在工程上只能近似维持：早期使用粗暴的权重剪切，后来转向基于插值流形的梯度惩罚（WGAN-GP）或谱归一化；若约束失效，Critic 可通过单调放大网络权重让分差无限发散。Critic 输出的是相对几何高度，不再具备概率意义。双网络交替极小极大博弈仍对超参数与更新步长配比敏感。
+:::
+
+在早期生成对抗网络的训练中，研究者常常观察到一个反常的动力学现象：训练刚刚启动不久，判别器的分类损失便迅速跌落至接近于零，而生成器的图像质量却停滞不前，梯度数值彻底消失。
+
+以往文献常将这一现象通俗解释为“判别器学得太快、生成器跟不上”。但 Arjovsky 与 Bottou（2017）在 *Towards Principled Methods for Training GANs* 中给出的几何测度分析表明，其根本成因源于**高维空间中两个概率分布支撑集（Supports）的本质不相交**。
+
+在连续高维感知空间（如图像空间 $\mathbb{R}^{D}$，$D \sim 10^5$）中，自然图像并不是均匀弥散在整个全维空间里的，而是紧密聚集在维数远低于 $D$ 的低维紧致子流形上。当两个低维子流形被嵌入同一个极高维连续空间时，它们在全空间的重叠测度几乎严格为零。即两者的有效支撑集是**相互正交且完全分离的**（Disjoint Supports）。
+
+当支撑集完全不重叠时，分类判别目标在数学与数值两个层面同时退化：
+
+- **数学层面：JS 散度常数饱和**。只要两分布的支撑集重叠测度为零，无论它们在样本空间中相距咫尺还是相隔万里，两者之间的 JS 散度在全域恒等于最大常数 $\log 2$。常数函数的空间导数处处为零，无法为生成器提供“正在靠近还是远离”的有效信号；
+- **数值层面：分类交叉熵回传梯度消失**。由于支撑集分离，判别器作为分类器能以近乎 100% 的置信度在两流形之间划出分离超平面。分界面两侧的样本经 Sigmoid 映射后迅速进入两端饱和极值区（真实样本趋向 1.0，生成样本趋向 0.0）。由于 Sigmoid 导数 $\sigma'(z) = \sigma(z)(1 - \sigma(z))$ 在饱和区急剧趋于零，反向传播回传给生成器的更新链条被硬性阻断。
+
+目标函数在支撑集不重叠时的双重失效，迫使学界弃用传统的分类散度，转向具有弱收敛连续性的几何度量——**Wasserstein 距离**。
+
+### Kantorovich-Rubinstein 对偶形式推导
+
+为了使距离度量在两分布完全不重叠的极端几何构型下依然能够提供平滑连续的位移指引，Arjovsky 等人于 2017 年提出了基于最优输运（Optimal Transport）理论的 WGAN。
+
+Wasserstein-1 距离（又称推土机距离，Earth Mover's Distance）直观衡量了将一个概率分布的几何质量“搬运、塑形”为另一个概率分布所需的最小做功代价（即输运质量与空间欧氏位移乘积的下确界）：
+
+$$
+W_1(P_r, P_g) = \inf_{\gamma \in \Pi(P_r, P_g)} \mathbb{E}_{(x, y) \sim \gamma}\big[ \|x - y\| \big]
+$$
+
+式中 $\Pi(P_r, P_g)$ 是以真实分布 $P_r$ 与生成分布 $P_g$ 为边缘分布的所有可能联合概率分布（联合输运方案）的集合。即使两个分布在样本空间中完全不相交，$W_1$ 距离的数值直接正比于它们在样本空间中的真实几何欧氏位移，绝不发生常数饱和。
+
+然而，原始定义中的下确界遍历的是所有合法的联合耦合 $\gamma$，在连续高维深度网络中根本无法直接求解。利用泛函分析中的 **Kantorovich-Rubinstein 对偶定理**，该距离被转写为其变分对偶形式：
+
+$$
+W_1(P_r, P_g) = \sup_{\|f\|_L \le 1} \Big( \mathbb{E}_{x \sim P_r}\big[ f(x) \big] - \mathbb{E}_{x \sim P_g}\big[ f(x) \big] \Big)
+$$
+
+这一对偶公式为深度学习提供了可微的操作接口。算法将其中的连续实值函数 $f(x)$ 参数化为一个未经过 Sigmoid 归一化的深度评判网络（Critic $f_\phi$）。其优化目标定义为：
+
+$$
+L_{\mathrm{Critic}}(\phi) = -\Big( \mathbb{E}_{x \sim P_r}\big[ f_\phi(x) \big] - \mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big] \Big)
+$$
+
+生成器的优化目标则简化为最大化 Critic 对生成样本的打分：
+
+$$
+L_{\mathrm{Generator}}(\theta) = -\mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big]
+$$
+
+### 理论约束的工程实现：Lipschitz 条件处理
+
+审视对偶公式中的**上确界约束条件 $\|f\|_L \le 1$**：它强制要求函数 $f$ 必须是一个 **1-Lipschitz 连续函数**，即在全空间满足对任意两点均有 $\|f(x_1) - f(x_2)\| \le \|x_1 - x_2\|$。
+
+必须指出这一约束的物理必要性：若取消该约束，由于真实样本与生成样本在空间中彼此分离，判别网络只需无限制放大自身线性层的权重矩阵，就能让实数打分之差发散至正无穷大。1-Lipschitz 条件充当了规范差异度量的刚性标尺，它约束 Critic 输出的局部斜率模长在样本空间中处处不超过 1（即 $\|\nabla_x f(x)\| \le 1$）。
+
+在实现层面，维持 Lipschitz 连续性经历了两个关键阶段：
+
+1. **权重剪切（Weight Clipping）**：早期 WGAN 强制将 Critic 每一层的权重矩阵硬性截断在固定的超参数区间 $[-c, c]$ 内。这一做法实现极其简陋，且会导致网络权重极度两极化聚集在 $\pm c$ 上，使得 Critic 退化为一个极其简单的分段线性函数，丧失学习高阶复杂特征的能力；
+2. **梯度惩罚（Gradient Penalty, WGAN-GP）**：Gulrajani 等人（2017）基于可微函数的充分必要条件，提出在真实样本 $x \sim P_r$ 与生成样本 $\tilde{x} \sim P_g$ 之间的随机线性插值点 $\hat{x} = \epsilon x + (1 - \epsilon)\tilde{x}$（$\epsilon \sim U(0, 1)$）上，对 Critic 梯度的模长直接施加双边惩罚项：
+   $$
+   L_{\mathrm{GP}} = \mathbb{E}_{\hat{x}}\left[ \big( \|\nabla_{\hat{x}} f_\phi(\hat{x})\|_2 - 1 \big)^2 \right]
+   $$
+   该项作为正则化项直接累加到 Critic 损失中，既保持了可微优化的柔性，又在两分布之间的有效输运过渡流形上牢牢锁住了 1-Lipschitz 条件。
+
+最后需厘清其输出语义：**WGAN Critic 的输出 $f_\phi(x)$ 是一个无界实数，它代表的是将分布差异映射后的几何高度投影，彻底脱离了后验分类概率的统计语义。**
+
+虽然 WGAN 解决了流形不重叠下的梯度消失问题，但在系统层面，判别对抗路线始终没有脱离其底层的博弈结构：计算图依然高度依赖生成器与判别器之间的极小极大交替优化（Minimax Optimization）。两个网络交替求导极易在鞍点周围产生极限环震荡，迫使算法必须小心翼翼地平衡两者的更新步长与训练轮次比例（如训练 5 步 Critic 才更新 1 步 Generator）。
+
+是否存在另一种完全不同的几何视角：我们既不强求计算完整的概率密度，也不依赖不稳定的双网络对抗，而是直接在概率分布的某种局部空间场上建立单网络的稳定回归？
+
+这便引出了第二条平行的几何路线——**得分匹配**。
+
+---
+
+## 得分匹配路线（Score Matching）
+
+:::info[核心速览：得分匹配与去噪扩散目标（Score Matching & DSM）]
+- **定义**：$L_{\mathrm{DSM}}(\theta) = \frac{1}{2}\mathbb{E}_{x_0, \boldsymbol{\epsilon}}\big[\|s_\theta(x_0 + \sigma\boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma}\|_2^2\big]$。取一张干净图像 $x_0$，叠加标准高斯扰动 $\sigma\boldsymbol{\epsilon}$，网络 $s_\theta$ 观察加噪样本后输出与数据同形状的空间向量，目标是拟合 $-\boldsymbol{\epsilon}/\sigma$（即指向干净数据流形的反向矢量）。本质上是一个标准的单网络 MSE 均方误差回归。
+- **最优解**：$s_\theta(x)$ 在全局极小处精确等于加噪边缘分布的得分函数 $\nabla_x \log p_\sigma(x)$。得分函数在每个空间坐标指向局部概率密度上升最陡峭的方向。现代扩散模型（DDPM）中网络预测的噪声残差 $\boldsymbol{\epsilon}_\theta$ 与得分满足简单代数关系 $\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)$，两者完全等价。
+- **为什么这样设计**：许多生成模型的未归一化密度 $\tilde{p}_\theta(x)$ 易得，但高维配分常数 $Z(\theta) = \int \tilde{p}_\theta(x)\mathrm{d}x$ 无法积分。得分函数关于数据坐标 $x$ 求导，常数项 $\nabla_x \log Z(\theta) = \mathbf{0}$ 被完全消去。直接拟合真实得分需要使用分部积分消去未知的数据密度，但这会换来一个高维雅可比矩阵的迹，算力无法承受。DSM 巧妙地通过对数据施加已知的高斯扰动，使条件扰动得分显式已知为 $-\boldsymbol{\epsilon}/\sigma$，彻底消除了雅可比迹的计算。
+- **适用与边界**：扩散模型与得分生成模型（NCSN、DDPM、Score SDE）的底层训练准则。只训练单一前向网络，目标是二次欧氏回归，完全摆脱了对抗训练的震荡与鞍点不稳定。代价转移到了生成采样端：无法像 GAN 那样单次前向出图，必须从纯高斯白噪声出发，沿着学到的得分向量场利用朗之万动力学逐步迭代去噪几十至上千步，采样计算开销显著高于 GAN。
+:::
+
+得分匹配（Score Matching，Hyvärinen, 2005）的哲学与判别对抗完全不同：它不再将两个分布视为整体去寻找最优检验函数，而是**直接去匹配概率分布在样本空间各处的局部对数梯度向量场**。
+
+要建立这条路线，我们需要依次解决三个环环相扣的理论与计算关卡：
+1. 模型侧：如何摆脱未知的配分归一化常数？
+2. 数据侧：如何面对未知的真实数据密度分布？
+3. 计算侧：如何避开极高维雅可比矩阵的迹运算？
+
+### 得分函数定义与配分函数消除
+
+对于任意连续型概率密度分布 $p(x)$，定义其**得分函数**（Score Function）为概率密度取对数后关于**数据输入空间坐标 $x$** 的一阶梯度向量场：
+
+$$
+s(x) \triangleq \nabla_x \log p(x)
+$$
+
+在统计建模中，许多复杂的高维连续概率分布可以表达为未归一化的能量形式：
+
+$$
+p_\theta(x) = \frac{\tilde{p}_\theta(x)}{Z(\theta)}
+$$
+
+式中分子 $\tilde{p}_\theta(x) > 0$ 是可以通过非归一化深度能量网络直接计算的标量；而分母 $Z(\theta) = \int \tilde{p}_\theta(x) \, \mathrm{d}x$ 是在全空间对数据 $x$ 进行积分的配分函数（Partition Function）。正是因为该积分项在高维感知空间中无法解析求值，才导致经典极大似然估计彻底陷入瘫痪。
+
+现在观察对两端取对数后的空间求导运算：
+
+$$
+\log p_\theta(x) = \log \tilde{p}_\theta(x) - \log Z(\theta)
+$$
+
+两端同时对数据输入坐标矢量 $x$ 施加空间梯度算子 $\nabla_x$：
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x) - \nabla_x \log Z(\theta)
+$$
+
+审视等式右侧的第二项：配分常数 $Z(\theta) = \int \tilde{p}_\theta(x') \, \mathrm{d}x'$ 是在积分变量 $x'$ 上完成全域积分后的标量，它完全由参数 $\theta$ 决定，在数学上**严格独立于具体的数据输入点 $x$**。
+
+因此，常数项关于空间坐标 $x$ 的一阶导数恒等于零向量：
+
+$$
+\nabla_x \log Z(\theta) = \mathbf{0}
+$$
+
+由此导出了得分匹配的核心恒等式：
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x)
+$$
+
+这个代数消元彻底解除了模型侧的归一化束缚：**无论分母的配分常数 $Z(\theta)$ 多么不可计算，只要对输入坐标求空间导数，该常数便在代数运算中被天然消去。** 基于得分函数的比较目标不需要计算任何归一化常数。
+
+### 目标推导：利用分部积分消除真实分布项
+
+模型侧的配分常数被消去了，接下来转向两个向量场之间的比较。理论上，我们希望训练一个神经网络 $s_\theta(x)$，使其在全空间以均方误差去拟合真实数据分布自身的得分场（真实得分）：
+
+$$
+L_{\mathrm{SM}}(\theta) = \frac{1}{2} \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \big\| s_\theta(x) - \nabla_x \log p_{\mathrm{data}}(x) \big\|_2^2 \right]
+$$
+
+然而，此处立刻暴露出数据侧的深层矛盾：**真实数据分布的解析式 $p_{\mathrm{data}}(x)$ 正是想要建模的未知目标，其真实的对数梯度场 $\nabla_x \log p_{\mathrm{data}}(x)$ 同样无法获知。** 如果目标函数的监督真值根本无法计算，计算机该如何对该损失求值？
+
+Hyvärinen（2005）通过高维**分部积分法**（Integration by Parts）化解了这一矛盾。我们将二阶范数展开为三项：
+
+$$
+\frac{1}{2} \| s_\theta(x) \|_2^2 - s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) + \frac{1}{2} \| \nabla_x \log p_{\mathrm{data}}(x) \|_2^2
+$$
+
+最后一项与模型参数 $\theta$ 无关，在反向传播中可直接视为常数略去。关注包含未知梯度的交叉项，将其写为积分形式：
+
+$$
+\mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) \right] = \sum_{i=1}^D \int s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x
+$$
+
+假设真实数据分布在无穷远处衰减至零（满足正则边界条件 $\lim_{\|x\| \to \infty} p_{\mathrm{data}}(x) s_\theta(x) = \mathbf{0}$），对每个空间维度 $x_i$ 应用分部积分：
+
+$$
+\int_{-\infty}^{\infty} s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x_i = \underbrace{\Big[ s_{\theta, i}(x) p_{\mathrm{data}}(x) \Big]_{-\infty}^{\infty}}_{= 0} - \int_{-\infty}^{\infty} p_{\mathrm{data}}(x) \frac{\partial s_{\theta, i}(x)}{\partial x_i} \, \mathrm{d}x_i
+$$
+
+在全部 $D$ 个维度上完成累加，偏导数项的和恰好汇聚为网络输出矢量场雅可比矩阵的迹（即散度 $\operatorname{div} s_\theta(x)$）：
+
+$$
+\sum_{i=1}^D \frac{\partial s_{\theta, i}(x)}{\partial x_i} = \operatorname{tr}\big(\nabla_x s_\theta(x)\big)
+$$
+
+将分部积分结果代回损失，原目标函数等价转换为**完全不显式包含真实数据得分的闭式目标**：
+
+$$
+J_{\mathrm{SM}}(\theta) = \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \operatorname{tr}\big(\nabla_x s_\theta(x)\big) + \frac{1}{2} \| s_\theta(x) \|_2^2 \right]
+$$
+
+这一推导实现了数据侧的消元：我们无需知道数据分布的显式解析式，只需从数据集中抽取真实样本 $x \sim p_{\mathrm{data}}$，计算网络输出关于输入的导数矩阵的对角线元素之和，便能无偏地拟合真实空间得分场。
+
+### 计算优化：去噪得分匹配（DSM）
+
+然而，原始得分匹配在高维感知数据中立刻遭遇了第三道严峻关卡——**雅可比矩阵迹的计算代价**。
+
+为了计算 $\operatorname{tr}(\nabla_x s_\theta(x)) = \sum_{i=1}^D \frac{\partial s_{\theta, i}}{\partial x_i}$，反向传播必须对网络输出的每一个维度分别求一次关于输入的偏导数。对于一张三通道图像（$256 \times 256 \times 3$），输入维度 $D \approx 1.96 \times 10^5$。计算一个 batch 的损失需要执行近二十万次自动微分反向传播，工程上完全不可承受。
+
+为了规避不可行的雅可比迹计算，Pascal Vincent 于 2011 年提出了**去噪得分匹配**（Denoising Score Matching, DSM）。其核心思路在于：**与其在干净数据流形上艰难求导，不如给原始数据主动施加已知的高斯扰动。**
+
+设干净数据为 $x_0 \sim p_{\mathrm{data}}$，我们向其注入方差为 $\sigma^2$ 的高斯噪声：
+
+$$
+\tilde{x} = x_0 + \sigma \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+此时，给定干净样本 $x_0$ 时加噪样本的条件扰动分布是一个已知的高斯核：$q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$。对其空间坐标直接求对数梯度，其真实的条件得分具有简明的封闭解：
+
+$$
+\nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) = - \frac{\tilde{x} - x_0}{\sigma^2} = - \frac{\boldsymbol{\epsilon}}{\sigma}
+$$
+
+:::note[Gaussian Distribution]
+见第一篇 1.2 的速览块。此处它是条件扰动核 $q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$：以干净样本 $x_0$ 为中心的各向同性高斯。
+上式用到的正是高斯的一条特征性质：其对数密度的梯度（得分）是仿射函数，处处线性指向分布中心——DSM 闭式回归目标的可行性完全依赖这一点。
+:::
+
+Vincent 证明了：在扰动分布上以均方误差拟合已知条件得分，在期望意义下严格等价于拟合加噪后的边缘分布真实得分（详细证明见附录 8.A）。由此，损失函数退化为极简的二次欧氏回归：
+
+$$
+L_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\left[ \left\| s_\theta(x_0 + \sigma \boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma} \right\|_2^2 \right]
+$$
+
+困扰高维计算的雅可比迹在代数中彻底消失了。整个训练过程退化为一个单次前向与单次反向即可完成的标准回归问题。
+
+### 采样生成算法：朗之万动力学（Langevin Dynamics）
+
+必须清醒地看到：路线 A（WGAN）训练完毕后，生成器网络 $G_\theta(z)$ 是现成的，采样只需一次前向传播；而路线 B 训练完成时，网络 $s_\theta(x)$ 输出的仅仅是一个**静态的空间矢量场**，它本身不是一个能够直接输出图像的生成器。
+
+如何从一个向量场中生成出真实样本？这就是**朗之万动力学**（Langevin Dynamics）所承担的使命。
+
+在物理学中，朗之万动力学描述了粒子在势能场中的受力迁移与热扩散运动。在得分场中，我们从纯高斯白噪声 $x_0 \sim \mathcal{N}(0, \mathbf{I})$ 启动，按照如下离散步长交替进行梯度上升与噪声注入迭代：
+
+$$
+x_{t+1} = x_t + \frac{\alpha_t}{2} s_\theta(x_t) + \sqrt{\alpha_t} \mathbf{z}_t, \quad \mathbf{z}_t \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+式中第一项由得分网络 $s_\theta(x_t) \approx \nabla_x \log p(x)$ 驱动，推动样本坐标沿着概率密度最陡峭的方向“爬坡”，寻找高概率密度的真实数据流形；第二项注入高斯扰动以防止粒子在局部极值点过早冻结，维持全域探索能力。当步长 $\alpha_t \to 0$ 且步数 $T \to \infty$ 时，该马尔可夫链的平稳分布严格收敛于数据分布本身。
+
+现代扩散模型（如 DDPM，Ho 等人，2020）正是去噪得分匹配与离散化朗之万动力学（或逆向随机微分方程 SDE）在多尺度噪声调度下的统一工程呈现。DDPM 预测的噪声残差与得分场满足直接的代数映射：
+
+$$
+\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)
+$$
+
+其损失函数在形式上与多尺度 DSM 严格同构。至此，得分匹配路线完成了从模型消元、数据消元、雅可比消元到多步采样生成的完整闭环。
+
+---
+
+## 路线对比：判别对抗与得分匹配
+
+在完成具体的推导后，我们可以将判别对抗与得分匹配放在同一张坐标系下进行横向对照：
+
+| 比较维度 | 判别对抗路线（WGAN） | 得分匹配路线（Score Matching / DSM） |
+| :--- | :--- | :--- |
+| **比较的数学对象** | 测度空间中两个概率分布本身的输运距离 | 样本空间中两个概率密度的对数梯度向量场 |
+| **如何绕开显式似然** | 利用 Kantorovich 对偶，将距离外包给判别网络代理 | 对数据坐标求导，常数项 $\nabla_x \log Z = \mathbf{0}$ 天然消去 |
+| **核心约束 / 技巧** | 1-Lipschitz 条件约束（权重剪切 / 梯度惩罚） | 高维分部积分消去未知密度；高斯加噪消去雅可比迹 |
+| **损失函数形式** | 双网络极小极大博弈（Minimax 对抗损失） | 单网络二次均方误差（MSE 回归损失） |
+| **训练动力学** | 依赖交替更新，易发生极限环震荡与鞍点不稳定 | 凸型二次回归，单网络优化极度稳定 |
+| **采样生成机制** | 极快：随机隐变量输入生成器，单次前向出图 | 较慢：从白噪声出发，沿矢量场多步迭代去噪（几十至千步） |
+| **主要工程失效** | 模式坍塌（Mode Collapse）、判别器过强导致梯度崩溃 | 采样步数过少导致轨迹漂移、累积截断误差 |
+
+纵观全篇的技术演化，我们可以清晰见证深度学习在比较概率对象时的**认知升维链条**：
+
+- 在前六篇中，我们始终在样本空间中度量单个预测的残差或样本对之间的相对几何；
+- 在第七篇中，我们尝试在测度空间中通过极大似然与变分下界直接拟合概率密度；
+- 到了本篇，面对密度不可写的困局，算法分化为两条全新路径：**要么通过对偶原理把两分布差异外包给可学习的 Critic 代理，要么在空间切向中直接对齐密度上升的向量场**。
+
+然而，无论上述哪一条路线，在实际落地中都必须面对一个共同的工程现实：**目标函数损失数值的持续下降，并不保证最终生成样本物理质量的同步改善。**
+
+---
+
+## 本章总结与遗留问题：分布匹配与生成质量的差异
+
+在传统分类或回归任务中，验证集损失数值的单调下降通常高度对应着错误率的降低。然而在生成建模中，分布优化目标与宏观评估指标之间存在着深层的解耦与步调不一。
+
+生成模型所追求的“优质”，在物理和统计意义上分散在几个互相独立、甚至彼此制约的评价维度上：
+
+1. **精确似然（Likelihood）**：反映模型对全域概率质量的平缓覆盖，数学上偏好平滑低频；
+2. **样本保真度（Sample Fidelity / Realism）**：反映生成样本局部高频细节的物理锐度与合理性；
+3. **样本多样性与覆盖率（Diversity & Coverage）**：反映模型能否均衡采样出训练集中包含的所有长尾类别与形态，避免落入局部模式坍塌（Mode Collapse）。
+
+在实践中，这些维度经常发生明显的撕裂：
+
+- 一个在负对数似然或 WGAN Critic 损失上取得极佳数值的模型，生成的画面在人类肉眼观察中可能非常模糊；
+- 相反，一个局部细节极其逼真锐利的模型，可能已经丢失了大部分长尾分布的多样性，仅仅记住了几种高频模式；
+- 常用的宏观评测指标在物理含义上也各不相同：FID（Fréchet Inception Distance）衡量的是深层特征空间中两个高斯近似分布之间的 Wasserstein-2 距离，对模式坍塌较敏感，却无法直接等价于单张图片的细部感知锐度；Inception Score（IS）仅衡量类别预测的确定性与全集的多样性，甚至完全不与真实测试集做跨分布对照。
+
+这种损失函数与最终评价体系之间的错位，揭示了深度学习系统工程中的一个普遍现实：**在面对高度复杂的真实感知任务时，没有任何单一的损失函数能够独立覆盖系统的全部预期。**
+
+当一个前沿系统需要同时满足高频细节保真、类别语义准确、长尾多样性覆盖以及几何拓扑对齐时，多个源自不同统计机制的损失函数必然会汇聚在同一个优化目标中。我们该如何理解这些不同物理量之间的联合加权与梯度竞争？这便将我们引向了全系列的终篇——**第九篇（多目标组合与梯度结构）**。
+
+---
+
+## 附录 8.A：去噪得分匹配（DSM）等价性推导
+
+本附录补全 8.3.3 节中 Vincent（2011）关于去噪得分匹配等价性的关键数学证明：证明在加噪扰动分布上拟合条件得分，在期望意义下与拟合边际分布的真实得分严格等价。
+
+定义加噪样本 $\tilde{x}$ 的边际概率分布为扰动核与真实数据分布的卷积：
+
+$$
+q_\sigma(\tilde{x}) = \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0
+$$
+
+我们要证明，以下两个优化目标关于网络参数 $\theta$ 的梯度严格相等：
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x}) \|_2^2 \right]
+$$
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \tilde{x} \sim q_\sigma(\tilde{x} \mid x_0)}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) \|_2^2 \right]
+$$
+
+将 $J_{\mathrm{ESM}}$ 的二次范数展开为三项，与 $\theta$ 相关的部分包含二阶模长项和交叉项：
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{\tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})] + C_1
+$$
+
+同理，将 $J_{\mathrm{DSM}}$ 展开：
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)] + C_2
+$$
+
+由于 $\mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] = \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2]$，两式的二阶模长项完全相同。因此只需证明两者的交叉项相等：
+
+对 $J_{\mathrm{DSM}}$ 的交叉项写出积分展开：
+
+$$
+\begin{aligned}
+\mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)]
+&= \iint p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0)}{q_\sigma(\tilde{x} \mid x_0)} \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x} \\
+&= \iint p_{\mathrm{data}}(x_0) s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x}
+\end{aligned}
+$$
+
+交换积分与求导顺序（由扰动核的光滑性保证）：
+
+$$
+\begin{aligned}
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \left( \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \right) \mathrm{d}\tilde{x} \\
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x}) \, \mathrm{d}\tilde{x} \\
+&= \int q_\sigma(\tilde{x}) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x})}{q_\sigma(\tilde{x})} \, \mathrm{d}\tilde{x} \\
+&= \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})]
+\end{aligned}
+$$
+
+上式严格等于 $J_{\mathrm{ESM}}$ 中的交叉项。因此两者关于网络参数 $\theta$ 的梯度完全一致：
+
+$$
+\nabla_\theta J_{\mathrm{DSM}}(\theta) = \nabla_\theta J_{\mathrm{ESM}}(\theta)
+$$
+
+证毕。由此确立了在加噪数据上用简单的条件得分拟合边际得分的完整数学合法性。

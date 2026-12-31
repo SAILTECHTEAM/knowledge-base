@@ -1,0 +1,392 @@
+---
+sidebar_position: 9
+title: "無顯式似然時的分佈比較"
+description: "WGAN、得分匹配與流匹配：在似然不可寫時比較分佈。"
+---
+
+# 無顯式似然時的分佈比較
+
+在第七篇中，無論是直接優化負對數似然，還是推導變分自編碼器的證據下界（ELBO），推導成立的前提始終是：**我們能夠顯式寫出條件發射概率密度 $p_\theta(x \mid z)$ 的解析表達式**。
+
+本篇面對的則是**隱式概率分佈生成建模**任務：輸入是從簡單先驗（如高斯分佈 $z \sim \mathcal{N}(0, I)$）中抽取的隱變量，模型是一個確定性生成網絡 $x = G_\theta(z)$。在追求高分辨率與複雜紋理的視覺合成任務中，第七篇的前提遭遇了徹底的瓦解：
+
+- 如果強迫網絡輸出高斯分佈的均值與方差，歐氏重構損失在面對多模態高頻紋理時傾向於對所有可能的像素配置取加權平均，導致生成的畫面普遍缺乏鋭度、嚴重模糊；
+- 如果引入深層非線性神經網絡直接作為生成變換 $x = G_\theta(z)$，該過程所隱含的誘導概率分佈 $p_\theta(x)$ 是一種**隱式概率分佈**（Implicit Distribution）——我們能以極快的速度從中並行採樣生成圖像，卻無法寫出它的顯式解析密度，也無法解析計算高維配分常數與變分證據下界。
+
+當顯式似然完全不可得時，我們無法沿用任何基於 $\log p_\theta(x)$ 的經典損失公式。此時，損失函數必須解決一個更為抽象的數學命題：**在兩個只能夠從中抽取樣本、但均寫不出顯式密度公式的高維概率分佈 $p_{\mathrm{data}}$ 與 $p_\theta$ 之間，如何定義並計算它們之間的幾何差異？**
+
+攻克隱式分佈比較存在兩條宏觀思路，本篇的展開線索由此確立：
+
+1. **判別對抗路線**（8.1–8.2 節）：依然試圖比較兩個分佈本身，但放棄解析積分，引入一個可學習的評判函數（Critic）作為變分代理。從標準 GAN 的 JS 散度飽和出發，推導出基於最優輸運的 **Wasserstein 距離（WGAN）** 及其 Lipschitz 連續性約束；
+2. **得分匹配路線**（8.3 節）：乾脆放棄比較分佈本身，轉而比較對數密度的空間矢量梯度場（Score）。通過空間求導直接消除未知配分常數，再借助分部積分消去未知數據得分，最終通過**去噪得分匹配（DSM）** 將高階雅可比計算退化為單步高斯迴歸，並由朗之萬動力學打通從向量場到採樣生成的閉環；
+3. **兩條路線的收束與評價邊界**（8.4–8.5 節）：橫向對比兩者的優化機制與代價權衡，並揭示無顯式似然優化中“損失數值與生成質量解耦”的工程現實。
+
+## 隱式分佈比較：判別對抗與生成對抗網絡（GAN）
+
+在生成對抗網絡（Generative Adversarial Networks, GAN, Goodfellow 等人，2014）中，算法放棄了對真實似然的估計，轉而確立了一個全新的比較原則：**引入一個可學習的輔助判別網絡（Critic / 判別器 $D_\phi$），讓其負責在樣本空間中捕捉真實數據與生成數據之間的統計反差；生成器 $G_\theta$ 則朝着削弱這一反差的方向更新。**
+
+在這個雙人博弈框架中，必須清晰界定判別器的本質定位：**Critic 輸出的標量數值，根本不是為了解決某個實際業務分類任務中的“類別判定準確率”，它在數學上僅僅是兩個高維連續分佈差異度量函數的動態可微代理（Surrogate）。**
+
+理解這一代理機制的關鍵在於其通用的變分結構。很多高維概率分佈之間的統計散度或幾何距離，在數學上均可表達為對某一函數族 $\mathcal{F}$ 取期望差的上確界：
+
+$$
+\mathcal{D}(P_r, P_g) = \sup_{f \in \mathcal{F}} \Big( \mathbb{E}_{x \sim P_r}[T_1(f(x))] - \mathbb{E}_{x \sim P_g}[T_2(f(x))] \Big)
+$$
+
+當我們用深度神經網絡 $f_\phi$ 來參數化測試函數 $f$ 時，求上確界的操作就轉化為了對判別網絡參數 $\phi$ 的梯度上升優化；隨後生成器 $G_\theta$ 通過極小化這一代理差異來更新參數。函數族 $\mathcal{F}$ 的約束條件不同，對應的度量幾何就完全不同：
+
+- 若限制函數輸出在 $(0, 1)$ 區間並採用二元交叉熵目標，判別器的理論最優解直接掛鈎真實分佈與生成分佈之間的 **Jensen-Shannon 散度（JS Divergence）**；
+- 若限制函數為 1-Lipschitz 連續函數並直接計算線性打分差，判別器的極大化目標則嚴格對偶於 **Wasserstein-1 距離**。
+
+在早期標準 GAN 中，判別器被賦予極小化二元交叉熵分類的任務：
+
+$$
+\min_G \max_D V(D, G) = \mathbb{E}_{x \sim P_r}[\log D(x)] + \mathbb{E}_{z \sim p(z)}[\log (1 - D(G(z)))]
+$$
+
+然而，這一基於分類概率目標的早期方案，在實際工程訓練中表現出極端的脆弱性與梯度崩潰。理解這一失效的幾何成因，直接揭示了為什麼高維分佈比較必須放棄分類散度、引入真正的幾何度量。
+
+## WGAN：基於 Wasserstein 距離的度量
+
+:::info[核心速覽：Wasserstein 對偶損失（WGAN Critic 目標）]
+- **定義**：$L_{\mathrm{Critic}} = -\big(\mathbb{E}_{x \sim P_r}[f_\phi(x)] - \mathbb{E}_{z \sim p(z)}[f_\phi(G_\theta(z))]\big)$。Critic $f_\phi$ 給每張圖打一個實數分，目標是拉大真實圖（來自 $P_r$）與生成圖（來自生成器 $G_\theta$）的平均分之差；生成器的目標 $-\mathbb{E}_z[f_\phi(G_\theta(z))]$ 則是抬高自己樣本的得分。兩者交替優化。
+- **最優解**：要求 $f_\phi$ 是 1-Lipschitz 函數，即輸入移動距離 $d$，分數最多變化 $d$。在這個約束下，上述分差的最大值嚴格等於兩個分佈之間的 $W_1$ 距離（推土機距離）：把生成分佈搬運塑形為真實分佈所需的最小几何功。Critic 訓練充分時，生成器就是在縮小這個真實的幾何度量。
+- **為什麼這樣設計**：真實圖像與生成圖像在高維空間中都緊密聚集在低維子流形上，兩者幾乎嚴格不重疊。標準 GAN 的判別器能以 100% 置信度將它們切開，對應的 JS 散度恆等於最大常數 $\log 2$，導致提供給生成器的梯度徹底消失。推土機距離在兩堆質量完全不重疊時，數值仍平滑正比於它們在空間中的真實歐氏距離，因而能持續提供平滑的位移梯度。
+- **適用與邊界**：用於無法寫出解析密度的隱式生成模型。Lipschitz 約束在工程上只能近似維持：早期使用粗暴的權重剪切，後來轉向基於插值流形的梯度懲罰（WGAN-GP）或譜歸一化；若約束失效，Critic 可通過單調放大網絡權重讓分差無限發散。Critic 輸出的是相對幾何高度，不再具備概率意義。雙網絡交替極小極大博弈仍對超參數與更新步長配比敏感。
+:::
+
+在早期生成對抗網絡的訓練中，研究者常常觀察到一個反常的動力學現象：訓練剛剛啓動不久，判別器的分類損失便迅速跌落至接近於零，而生成器的圖像質量卻停滯不前，梯度數值徹底消失。
+
+以往文獻常將這一現象通俗解釋為“判別器學得太快、生成器跟不上”。但 Arjovsky 與 Bottou（2017）在 *Towards Principled Methods for Training GANs* 中給出的幾何測度分析表明，其根本成因源於**高維空間中兩個概率分佈支撐集（Supports）的本質不相交**。
+
+在連續高維感知空間（如圖像空間 $\mathbb{R}^{D}$，$D \sim 10^5$）中，自然圖像並不是均勻彌散在整個全維空間裏的，而是緊密聚集在維數遠低於 $D$ 的低維緊緻子流形上。當兩個低維子流形被嵌入同一個極高維連續空間時，它們在全空間的重疊測度幾乎嚴格為零。即兩者的有效支撐集是**相互正交且完全分離的**（Disjoint Supports）。
+
+當支撐集完全不重疊時，分類判別目標在數學與數值兩個層面同時退化：
+
+- **數學層面：JS 散度常數飽和**。只要兩分佈的支撐集重疊測度為零，無論它們在樣本空間中相距咫尺還是相隔萬里，兩者之間的 JS 散度在全域恆等於最大常數 $\log 2$。常數函數的空間導數處處為零，無法為生成器提供“正在靠近還是遠離”的有效信號；
+- **數值層面：分類交叉熵回傳梯度消失**。由於支撐集分離，判別器作為分類器能以近乎 100% 的置信度在兩流形之間劃出分離超平面。分界面兩側的樣本經 Sigmoid 映射後迅速進入兩端飽和極值區（真實樣本趨向 1.0，生成樣本趨向 0.0）。由於 Sigmoid 導數 $\sigma'(z) = \sigma(z)(1 - \sigma(z))$ 在飽和區急劇趨於零，反向傳播回傳給生成器的更新鏈條被硬性阻斷。
+
+目標函數在支撐集不重疊時的雙重失效，迫使學界棄用傳統的分類散度，轉向具有弱收斂連續性的幾何度量——**Wasserstein 距離**。
+
+### Kantorovich-Rubinstein 對偶形式推導
+
+為了使距離度量在兩分佈完全不重疊的極端幾何構型下依然能夠提供平滑連續的位移指引，Arjovsky 等人於 2017 年提出了基於最優輸運（Optimal Transport）理論的 WGAN。
+
+Wasserstein-1 距離（又稱推土機距離，Earth Mover's Distance）直觀衡量了將一個概率分佈的幾何質量“搬運、塑形”為另一個概率分佈所需的最小做功代價（即輸運質量與空間歐氏位移乘積的下確界）：
+
+$$
+W_1(P_r, P_g) = \inf_{\gamma \in \Pi(P_r, P_g)} \mathbb{E}_{(x, y) \sim \gamma}\big[ \|x - y\| \big]
+$$
+
+式中 $\Pi(P_r, P_g)$ 是以真實分佈 $P_r$ 與生成分佈 $P_g$ 為邊緣分佈的所有可能聯合概率分佈（聯合輸運方案）的集合。即使兩個分佈在樣本空間中完全不相交，$W_1$ 距離的數值直接正比於它們在樣本空間中的真實幾何歐氏位移，絕不發生常數飽和。
+
+然而，原始定義中的下確界遍歷的是所有合法的聯合耦合 $\gamma$，在連續高維深度網絡中根本無法直接求解。利用泛函分析中的 **Kantorovich-Rubinstein 對偶定理**，該距離被轉寫為其變分對偶形式：
+
+$$
+W_1(P_r, P_g) = \sup_{\|f\|_L \le 1} \Big( \mathbb{E}_{x \sim P_r}\big[ f(x) \big] - \mathbb{E}_{x \sim P_g}\big[ f(x) \big] \Big)
+$$
+
+這一對偶公式為深度學習提供了可微的操作接口。算法將其中的連續實值函數 $f(x)$ 參數化為一個未經過 Sigmoid 歸一化的深度評判網絡（Critic $f_\phi$）。其優化目標定義為：
+
+$$
+L_{\mathrm{Critic}}(\phi) = -\Big( \mathbb{E}_{x \sim P_r}\big[ f_\phi(x) \big] - \mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big] \Big)
+$$
+
+生成器的優化目標則簡化為最大化 Critic 對生成樣本的打分：
+
+$$
+L_{\mathrm{Generator}}(\theta) = -\mathbb{E}_{z \sim p(z)}\big[ f_\phi(G_\theta(z)) \big]
+$$
+
+### 理論約束的工程實現：Lipschitz 條件處理
+
+審視對偶公式中的**上確界約束條件 $\|f\|_L \le 1$**：它強制要求函數 $f$ 必須是一個 **1-Lipschitz 連續函數**，即在全空間滿足對任意兩點均有 $\|f(x_1) - f(x_2)\| \le \|x_1 - x_2\|$。
+
+必須指出這一約束的物理必要性：若取消該約束，由於真實樣本與生成樣本在空間中彼此分離，判別網絡只需無限制放大自身線性層的權重矩陣，就能讓實數打分之差發散至正無窮大。1-Lipschitz 條件充當了規範差異度量的剛性標尺，它約束 Critic 輸出的局部斜率模長在樣本空間中處處不超過 1（即 $\|\nabla_x f(x)\| \le 1$）。
+
+在實現層面，維持 Lipschitz 連續性經歷了兩個關鍵階段：
+
+1. **權重剪切（Weight Clipping）**：早期 WGAN 強制將 Critic 每一層的權重矩陣硬性截斷在固定的超參數區間 $[-c, c]$ 內。這一做法實現極其簡陋，且會導致網絡權重極度兩極化聚集在 $\pm c$ 上，使得 Critic 退化為一個極其簡單的分段線性函數，喪失學習高階複雜特徵的能力；
+2. **梯度懲罰（Gradient Penalty, WGAN-GP）**：Gulrajani 等人（2017）基於可微函數的充分必要條件，提出在真實樣本 $x \sim P_r$ 與生成樣本 $\tilde{x} \sim P_g$ 之間的隨機線性插值點 $\hat{x} = \epsilon x + (1 - \epsilon)\tilde{x}$（$\epsilon \sim U(0, 1)$）上，對 Critic 梯度的模長直接施加雙邊懲罰項：
+   $$
+   L_{\mathrm{GP}} = \mathbb{E}_{\hat{x}}\left[ \big( \|\nabla_{\hat{x}} f_\phi(\hat{x})\|_2 - 1 \big)^2 \right]
+   $$
+   該項作為正則化項直接累加到 Critic 損失中，既保持了可微優化的柔性，又在兩分佈之間的有效輸運過渡流形上牢牢鎖住了 1-Lipschitz 條件。
+
+最後需釐清其輸出語義：**WGAN Critic 的輸出 $f_\phi(x)$ 是一個無界實數，它代表的是將分佈差異映射後的幾何高度投影，徹底脱離了後驗分類概率的統計語義。**
+
+雖然 WGAN 解決了流形不重疊下的梯度消失問題，但在系統層面，判別對抗路線始終沒有脱離其底層的博弈結構：計算圖依然高度依賴生成器與判別器之間的極小極大交替優化（Minimax Optimization）。兩個網絡交替求導極易在鞍點周圍產生極限環震盪，迫使算法必須小心翼翼地平衡兩者的更新步長與訓練輪次比例（如訓練 5 步 Critic 才更新 1 步 Generator）。
+
+是否存在另一種完全不同的幾何視角：我們既不強求計算完整的概率密度，也不依賴不穩定的雙網絡對抗，而是直接在概率分佈的某種局部空間場上建立單網絡的穩定迴歸？
+
+這便引出了第二條平行的幾何路線——**得分匹配**。
+
+---
+
+## 得分匹配路線（Score Matching）
+
+:::info[核心速覽：得分匹配與去噪擴散目標（Score Matching & DSM）]
+- **定義**：$L_{\mathrm{DSM}}(\theta) = \frac{1}{2}\mathbb{E}_{x_0, \boldsymbol{\epsilon}}\big[\|s_\theta(x_0 + \sigma\boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma}\|_2^2\big]$。取一張乾淨圖像 $x_0$，疊加標準高斯擾動 $\sigma\boldsymbol{\epsilon}$，網絡 $s_\theta$ 觀察加噪樣本後輸出與數據同形狀的空間向量，目標是擬合 $-\boldsymbol{\epsilon}/\sigma$（即指向乾淨數據流形的反向矢量）。本質上是一個標準的單網絡 MSE 均方誤差迴歸。
+- **最優解**：$s_\theta(x)$ 在全局極小處精確等於加噪邊緣分佈的得分函數 $\nabla_x \log p_\sigma(x)$。得分函數在每個空間座標指向局部概率密度上升最陡峭的方向。現代擴散模型（DDPM）中網絡預測的噪聲殘差 $\boldsymbol{\epsilon}_\theta$ 與得分滿足簡單代數關係 $\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)$，兩者完全等價。
+- **為什麼這樣設計**：許多生成模型的未歸一化密度 $\tilde{p}_\theta(x)$ 易得，但高維配分常數 $Z(\theta) = \int \tilde{p}_\theta(x)\mathrm{d}x$ 無法積分。得分函數關於數據座標 $x$ 求導，常數項 $\nabla_x \log Z(\theta) = \mathbf{0}$ 被完全消去。直接擬合真實得分需要使用分部積分消去未知的數據密度，但這會換來一個高維雅可比矩陣的跡，算力無法承受。DSM 巧妙地通過對數據施加已知的高斯擾動，使條件擾動得分顯式已知為 $-\boldsymbol{\epsilon}/\sigma$，徹底消除了雅可比跡的計算。
+- **適用與邊界**：擴散模型與得分生成模型（NCSN、DDPM、Score SDE）的底層訓練準則。只訓練單一前向網絡，目標是二次歐氏迴歸，完全擺脱了對抗訓練的震盪與鞍點不穩定。代價轉移到了生成採樣端：無法像 GAN 那樣單次前向出圖，必須從純高斯白噪聲出發，沿着學到的得分向量場利用朗之萬動力學逐步迭代去噪幾十至上千步，採樣計算開銷顯著高於 GAN。
+:::
+
+得分匹配（Score Matching，Hyvärinen, 2005）的哲學與判別對抗完全不同：它不再將兩個分佈視為整體去尋找最優檢驗函數，而是**直接去匹配概率分佈在樣本空間各處的局部對數梯度向量場**。
+
+要建立這條路線，我們需要依次解決三個環環相扣的理論與計算關卡：
+1. 模型側：如何擺脱未知的配分歸一化常數？
+2. 數據側：如何面對未知的真實數據密度分佈？
+3. 計算側：如何避開極高維雅可比矩陣的跡運算？
+
+### 得分函數定義與配分函數消除
+
+對於任意連續型概率密度分佈 $p(x)$，定義其**得分函數**（Score Function）為概率密度取對數後關於**數據輸入空間座標 $x$** 的一階梯度向量場：
+
+$$
+s(x) \triangleq \nabla_x \log p(x)
+$$
+
+在統計建模中，許多複雜的高維連續概率分佈可以表達為未歸一化的能量形式：
+
+$$
+p_\theta(x) = \frac{\tilde{p}_\theta(x)}{Z(\theta)}
+$$
+
+式中分子 $\tilde{p}_\theta(x) > 0$ 是可以通過非歸一化深度能量網絡直接計算的標量；而分母 $Z(\theta) = \int \tilde{p}_\theta(x) \, \mathrm{d}x$ 是在全空間對數據 $x$ 進行積分的配分函數（Partition Function）。正是因為該積分項在高維感知空間中無法解析求值，才導致經典極大似然估計徹底陷入癱瘓。
+
+現在觀察對兩端取對數後的空間求導運算：
+
+$$
+\log p_\theta(x) = \log \tilde{p}_\theta(x) - \log Z(\theta)
+$$
+
+兩端同時對數據輸入座標矢量 $x$ 施加空間梯度算子 $\nabla_x$：
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x) - \nabla_x \log Z(\theta)
+$$
+
+審視等式右側的第二項：配分常數 $Z(\theta) = \int \tilde{p}_\theta(x') \, \mathrm{d}x'$ 是在積分變量 $x'$ 上完成全域積分後的標量，它完全由參數 $\theta$ 決定，在數學上**嚴格獨立於具體的數據輸入點 $x$**。
+
+因此，常數項關於空間座標 $x$ 的一階導數恆等於零向量：
+
+$$
+\nabla_x \log Z(\theta) = \mathbf{0}
+$$
+
+由此導出了得分匹配的核心恆等式：
+
+$$
+\nabla_x \log p_\theta(x) = \nabla_x \log \tilde{p}_\theta(x)
+$$
+
+這個代數消元徹底解除了模型側的歸一化束縛：**無論分母的配分常數 $Z(\theta)$ 多麼不可計算，只要對輸入座標求空間導數，該常數便在代數運算中被天然消去。** 基於得分函數的比較目標不需要計算任何歸一化常數。
+
+### 目標推導：利用分部積分消除真實分佈項
+
+模型側的配分常數被消去了，接下來轉向兩個向量場之間的比較。理論上，我們希望訓練一個神經網絡 $s_\theta(x)$，使其在全空間以均方誤差去擬合真實數據分佈自身的得分場（真實得分）：
+
+$$
+L_{\mathrm{SM}}(\theta) = \frac{1}{2} \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \big\| s_\theta(x) - \nabla_x \log p_{\mathrm{data}}(x) \big\|_2^2 \right]
+$$
+
+然而，此處立刻暴露出數據側的深層矛盾：**真實數據分佈的解析式 $p_{\mathrm{data}}(x)$ 正是想要建模的未知目標，其真實的對數梯度場 $\nabla_x \log p_{\mathrm{data}}(x)$ 同樣無法獲知。** 如果目標函數的監督真值根本無法計算，計算機該如何對該損失求值？
+
+Hyvärinen（2005）通過高維**分部積分法**（Integration by Parts）化解了這一矛盾。我們將二階範數展開為三項：
+
+$$
+\frac{1}{2} \| s_\theta(x) \|_2^2 - s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) + \frac{1}{2} \| \nabla_x \log p_{\mathrm{data}}(x) \|_2^2
+$$
+
+最後一項與模型參數 $\theta$ 無關，在反向傳播中可直接視為常數略去。關注包含未知梯度的交叉項，將其寫為積分形式：
+
+$$
+\mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ s_\theta(x)^\top \nabla_x \log p_{\mathrm{data}}(x) \right] = \sum_{i=1}^D \int s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x
+$$
+
+假設真實數據分佈在無窮遠處衰減至零（滿足正則邊界條件 $\lim_{\|x\| \to \infty} p_{\mathrm{data}}(x) s_\theta(x) = \mathbf{0}$），對每個空間維度 $x_i$ 應用分部積分：
+
+$$
+\int_{-\infty}^{\infty} s_{\theta, i}(x) \frac{\partial p_{\mathrm{data}}(x)}{\partial x_i} \, \mathrm{d}x_i = \underbrace{\Big[ s_{\theta, i}(x) p_{\mathrm{data}}(x) \Big]_{-\infty}^{\infty}}_{= 0} - \int_{-\infty}^{\infty} p_{\mathrm{data}}(x) \frac{\partial s_{\theta, i}(x)}{\partial x_i} \, \mathrm{d}x_i
+$$
+
+在全部 $D$ 個維度上完成累加，偏導數項的和恰好匯聚為網絡輸出矢量場雅可比矩陣的跡（即散度 $\operatorname{div} s_\theta(x)$）：
+
+$$
+\sum_{i=1}^D \frac{\partial s_{\theta, i}(x)}{\partial x_i} = \operatorname{tr}\big(\nabla_x s_\theta(x)\big)
+$$
+
+將分部積分結果代回損失，原目標函數等價轉換為**完全不顯式包含真實數據得分的閉式目標**：
+
+$$
+J_{\mathrm{SM}}(\theta) = \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \operatorname{tr}\big(\nabla_x s_\theta(x)\big) + \frac{1}{2} \| s_\theta(x) \|_2^2 \right]
+$$
+
+這一推導實現了數據側的消元：我們無需知道數據分佈的顯式解析式，只需從數據集中抽取真實樣本 $x \sim p_{\mathrm{data}}$，計算網絡輸出關於輸入的導數矩陣的對角線元素之和，便能無偏地擬合真實空間得分場。
+
+### 計算優化：去噪得分匹配（DSM）
+
+然而，原始得分匹配在高維感知數據中立刻遭遇了第三道嚴峻關卡——**雅可比矩陣跡的計算代價**。
+
+為了計算 $\operatorname{tr}(\nabla_x s_\theta(x)) = \sum_{i=1}^D \frac{\partial s_{\theta, i}}{\partial x_i}$，反向傳播必須對網絡輸出的每一個維度分別求一次關於輸入的偏導數。對於一張三通道圖像（$256 \times 256 \times 3$），輸入維度 $D \approx 1.96 \times 10^5$。計算一個 batch 的損失需要執行近二十萬次自動微分反向傳播，工程上完全不可承受。
+
+為了規避不可行的雅可比跡計算，Pascal Vincent 於 2011 年提出了**去噪得分匹配**（Denoising Score Matching, DSM）。其核心思路在於：**與其在乾淨數據流形上艱難求導，不如給原始數據主動施加已知的高斯擾動。**
+
+設乾淨數據為 $x_0 \sim p_{\mathrm{data}}$，我們向其注入方差為 $\sigma^2$ 的高斯噪聲：
+
+$$
+\tilde{x} = x_0 + \sigma \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+此時，給定乾淨樣本 $x_0$ 時加噪樣本的條件擾動分佈是一個已知的高斯核：$q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$。對其空間座標直接求對數梯度，其真實的條件得分具有簡明的封閉解：
+
+$$
+\nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) = - \frac{\tilde{x} - x_0}{\sigma^2} = - \frac{\boldsymbol{\epsilon}}{\sigma}
+$$
+
+:::note[Gaussian Distribution]
+見第一篇 1.2 的速覽塊。此處它是條件擾動核 $q_\sigma(\tilde{x} \mid x_0) = \mathcal{N}(x_0, \sigma^2 \mathbf{I})$：以乾淨樣本 $x_0$ 為中心的各向同性高斯。
+上式用到的正是高斯的一條特徵性質：其對數密度的梯度（得分）是仿射函數，處處線性指向分佈中心——DSM 閉式迴歸目標的可行性完全依賴這一點。
+:::
+
+Vincent 證明了：在擾動分佈上以均方誤差擬合已知條件得分，在期望意義下嚴格等價於擬合加噪後的邊緣分佈真實得分（詳細證明見附錄 8.A）。由此，損失函數退化為極簡的二次歐氏迴歸：
+
+$$
+L_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\left[ \left\| s_\theta(x_0 + \sigma \boldsymbol{\epsilon}) + \frac{\boldsymbol{\epsilon}}{\sigma} \right\|_2^2 \right]
+$$
+
+困擾高維計算的雅可比跡在代數中徹底消失了。整個訓練過程退化為一個單次前向與單次反向即可完成的標準迴歸問題。
+
+### 採樣生成算法：朗之萬動力學（Langevin Dynamics）
+
+必須清醒地看到：路線 A（WGAN）訓練完畢後，生成器網絡 $G_\theta(z)$ 是現成的，採樣只需一次前向傳播；而路線 B 訓練完成時，網絡 $s_\theta(x)$ 輸出的僅僅是一個**靜態的空間矢量場**，它本身不是一個能夠直接輸出圖像的生成器。
+
+如何從一個向量場中生成出真實樣本？這就是**朗之萬動力學**（Langevin Dynamics）所承擔的使命。
+
+在物理學中，朗之萬動力學描述了粒子在勢能場中的受力遷移與熱擴散運動。在得分場中，我們從純高斯白噪聲 $x_0 \sim \mathcal{N}(0, \mathbf{I})$ 啓動，按照如下離散步長交替進行梯度上升與噪聲注入迭代：
+
+$$
+x_{t+1} = x_t + \frac{\alpha_t}{2} s_\theta(x_t) + \sqrt{\alpha_t} \mathbf{z}_t, \quad \mathbf{z}_t \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+式中第一項由得分網絡 $s_\theta(x_t) \approx \nabla_x \log p(x)$ 驅動，推動樣本座標沿着概率密度最陡峭的方向“爬坡”，尋找高概率密度的真實數據流形；第二項注入高斯擾動以防止粒子在局部極值點過早凍結，維持全域探索能力。當步長 $\alpha_t \to 0$ 且步數 $T \to \infty$ 時，該馬爾可夫鏈的平穩分佈嚴格收斂於數據分佈本身。
+
+現代擴散模型（如 DDPM，Ho 等人，2020）正是去噪得分匹配與離散化朗之萬動力學（或逆向隨機微分方程 SDE）在多尺度噪聲調度下的統一工程呈現。DDPM 預測的噪聲殘差與得分場滿足直接的代數映射：
+
+$$
+\boldsymbol{\epsilon}_\theta(x_t, t) = -\sigma_t s_\theta(x_t, t)
+$$
+
+其損失函數在形式上與多尺度 DSM 嚴格同構。至此，得分匹配路線完成了從模型消元、數據消元、雅可比消元到多步採樣生成的完整閉環。
+
+---
+
+## 路線對比：判別對抗與得分匹配
+
+在完成具體的推導後，我們可以將判別對抗與得分匹配放在同一張座標系下進行橫向對照：
+
+| 比較維度 | 判別對抗路線（WGAN） | 得分匹配路線（Score Matching / DSM） |
+| :--- | :--- | :--- |
+| **比較的數學對象** | 測度空間中兩個概率分佈本身的輸運距離 | 樣本空間中兩個概率密度的對數梯度向量場 |
+| **如何繞開顯式似然** | 利用 Kantorovich 對偶，將距離外包給判別網絡代理 | 對數據座標求導，常數項 $\nabla_x \log Z = \mathbf{0}$ 天然消去 |
+| **核心約束 / 技巧** | 1-Lipschitz 條件約束（權重剪切 / 梯度懲罰） | 高維分部積分消去未知密度；高斯加噪消去雅可比跡 |
+| **損失函數形式** | 雙網絡極小極大博弈（Minimax 對抗損失） | 單網絡二次均方誤差（MSE 迴歸損失） |
+| **訓練動力學** | 依賴交替更新，易發生極限環震盪與鞍點不穩定 | 凸型二次迴歸，單網絡優化極度穩定 |
+| **採樣生成機制** | 極快：隨機隱變量輸入生成器，單次前向出圖 | 較慢：從白噪聲出發，沿矢量場多步迭代去噪（幾十至千步） |
+| **主要工程失效** | 模式坍塌（Mode Collapse）、判別器過強導致梯度崩潰 | 採樣步數過少導致軌跡漂移、累積截斷誤差 |
+
+縱觀全篇的技術演化，我們可以清晰見證深度學習在比較概率對象時的**認知升維鏈條**：
+
+- 在前六篇中，我們始終在樣本空間中度量單個預測的殘差或樣本對之間的相對幾何；
+- 在第七篇中，我們嘗試在測度空間中通過極大似然與變分下界直接擬合概率密度；
+- 到了本篇，面對密度不可寫的困局，算法分化為兩條全新路徑：**要麼通過對偶原理把兩分佈差異外包給可學習的 Critic 代理，要麼在空間切向中直接對齊密度上升的向量場**。
+
+然而，無論上述哪一條路線，在實際落地中都必須面對一個共同的工程現實：**目標函數損失數值的持續下降，並不保證最終生成樣本物理質量的同步改善。**
+
+---
+
+## 本章總結與遺留問題：分佈匹配與生成質量的差異
+
+在傳統分類或迴歸任務中，驗證集損失數值的單調下降通常高度對應着錯誤率的降低。然而在生成建模中，分佈優化目標與宏觀評估指標之間存在着深層的解耦與步調不一。
+
+生成模型所追求的“優質”，在物理和統計意義上分散在幾個互相獨立、甚至彼此制約的評價維度上：
+
+1. **精確似然（Likelihood）**：反映模型對全域概率質量的平緩覆蓋，數學上偏好平滑低頻；
+2. **樣本保真度（Sample Fidelity / Realism）**：反映生成樣本局部高頻細節的物理鋭度與合理性；
+3. **樣本多樣性與覆蓋率（Diversity & Coverage）**：反映模型能否均衡採樣出訓練集中包含的所有長尾類別與形態，避免落入局部模式坍塌（Mode Collapse）。
+
+在實踐中，這些維度經常發生明顯的撕裂：
+
+- 一個在負對數似然或 WGAN Critic 損失上取得極佳數值的模型，生成的畫面在人類肉眼觀察中可能非常模糊；
+- 相反，一個局部細節極其逼真鋭利的模型，可能已經丟失了大部分長尾分佈的多樣性，僅僅記住了幾種高頻模式；
+- 常用的宏觀評測指標在物理含義上也各不相同：FID（Fréchet Inception Distance）衡量的是深層特徵空間中兩個高斯近似分佈之間的 Wasserstein-2 距離，對模式坍塌較敏感，卻無法直接等價於單張圖片的細部感知鋭度；Inception Score（IS）僅衡量類別預測的確定性與全集的多樣性，甚至完全不與真實測試集做跨分佈對照。
+
+這種損失函數與最終評價體系之間的錯位，揭示了深度學習系統工程中的一個普遍現實：**在面對高度複雜的真實感知任務時，沒有任何單一的損失函數能夠獨立覆蓋系統的全部預期。**
+
+當一個前沿系統需要同時滿足高頻細節保真、類別語義準確、長尾多樣性覆蓋以及幾何拓撲對齊時，多個源自不同統計機制的損失函數必然會匯聚在同一個優化目標中。我們該如何理解這些不同物理量之間的聯合加權與梯度競爭？這便將我們引向了全系列的終篇——**第九篇（多目標組合與梯度結構）**。
+
+---
+
+## 附錄 8.A：去噪得分匹配（DSM）等價性推導
+
+本附錄補全 8.3.3 節中 Vincent（2011）關於去噪得分匹配等價性的關鍵數學證明：證明在加噪擾動分佈上擬合條件得分，在期望意義下與擬合邊際分佈的真實得分嚴格等價。
+
+定義加噪樣本 $\tilde{x}$ 的邊際概率分佈為擾動核與真實數據分佈的卷積：
+
+$$
+q_\sigma(\tilde{x}) = \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0
+$$
+
+我們要證明，以下兩個優化目標關於網絡參數 $\theta$ 的梯度嚴格相等：
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x}) \|_2^2 \right]
+$$
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0 \sim p_{\mathrm{data}}, \, \tilde{x} \sim q_\sigma(\tilde{x} \mid x_0)}\left[ \| s_\theta(\tilde{x}) - \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0) \|_2^2 \right]
+$$
+
+將 $J_{\mathrm{ESM}}$ 的二次範數展開為三項，與 $\theta$ 相關的部分包含二階模長項和交叉項：
+
+$$
+J_{\mathrm{ESM}}(\theta) = \frac{1}{2} \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{\tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})] + C_1
+$$
+
+同理，將 $J_{\mathrm{DSM}}$ 展開：
+
+$$
+J_{\mathrm{DSM}}(\theta) = \frac{1}{2} \mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] - \mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)] + C_2
+$$
+
+由於 $\mathbb{E}_{x_0, \tilde{x}}[\|s_\theta(\tilde{x})\|_2^2] = \mathbb{E}_{\tilde{x}}[\|s_\theta(\tilde{x})\|_2^2]$，兩式的二階模長項完全相同。因此只需證明兩者的交叉項相等：
+
+對 $J_{\mathrm{DSM}}$ 的交叉項寫出積分展開：
+
+$$
+\begin{aligned}
+\mathbb{E}_{x_0, \tilde{x}}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x} \mid x_0)]
+&= \iint p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0)}{q_\sigma(\tilde{x} \mid x_0)} \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x} \\
+&= \iint p_{\mathrm{data}}(x_0) s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \, \mathrm{d}\tilde{x}
+\end{aligned}
+$$
+
+交換積分與求導順序（由擾動核的光滑性保證）：
+
+$$
+\begin{aligned}
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \left( \int p_{\mathrm{data}}(x_0) q_\sigma(\tilde{x} \mid x_0) \, \mathrm{d}x_0 \right) \mathrm{d}\tilde{x} \\
+&= \int s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} q_\sigma(\tilde{x}) \, \mathrm{d}\tilde{x} \\
+&= \int q_\sigma(\tilde{x}) s_\theta(\tilde{x})^\top \frac{\nabla_{\tilde{x}} q_\sigma(\tilde{x})}{q_\sigma(\tilde{x})} \, \mathrm{d}\tilde{x} \\
+&= \mathbb{E}_{\tilde{x} \sim q_\sigma(\tilde{x})}[s_\theta(\tilde{x})^\top \nabla_{\tilde{x}} \log q_\sigma(\tilde{x})]
+\end{aligned}
+$$
+
+上式嚴格等於 $J_{\mathrm{ESM}}$ 中的交叉項。因此兩者關於網絡參數 $\theta$ 的梯度完全一致：
+
+$$
+\nabla_\theta J_{\mathrm{DSM}}(\theta) = \nabla_\theta J_{\mathrm{ESM}}(\theta)
+$$
+
+證畢。由此確立了在加噪數據上用簡單的條件得分擬合邊際得分的完整數學合法性。

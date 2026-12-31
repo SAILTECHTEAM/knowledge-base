@@ -1,0 +1,217 @@
+---
+sidebar_position: 4
+title: "TSM: Temporal Shift Module"
+description: "Temporal Shift Module: equipping 2D CNNs with temporal modeling via zero-parameter channel shifting, including partial shift, residual insertion, and online streaming inference."
+---
+
+# 2D CNN Video Understanding Series (3) TSM: Temporal Shift Module
+
+> Series: 2D CNN Video Understanding Series (3) TSM
+> Paper: Ji Lin et al., *TSM: Temporal Shift Module for Efficient Video Understanding*, ICCV 2019.
+> Previous: [TRN: Temporal Relational Reasoning](./trn) | Start: [TSN: Temporal Segment Sampling](./tsn)
+
+In [TRN](./trn), placing relational reasoning on top of the network restored the temporal ordering lost by [TSN](./tsn), but exposed a clear ceiling: top-level discrete modeling cannot capture fine-grained continuous motion between frames. Following the direction outlined at the end of TRN—pushing temporal interaction inside the backbone feature layers—TSM takes a more direct step: injecting temporal interaction directly into a 2D convolutional backbone with **zero extra parameters and zero extra FLOPs** on paper.
+
+Proposed by Song Han's group at MIT, TSM (*Temporal Shift Module for Efficient Video Understanding*) bypasses explicit temporal convolution layers. Instead, it decomposes a convolution into **shift** and **multiply-accumulate (MAC)** steps, fixes the temporal kernel to a channel permutation, and delegates all temporal mixing compute to the existing 2D spatial convolutions. This document derives TSM's mathematical equivalence, analyzes its failure modes and engineering fixes, and concludes with a brief assessment of the spatio-temporal extension STSM.
+
+## Core Idea
+
+Video features inside a convolutional network are typically represented as a 5D activation tensor $A \in \mathbb{R}^{N \times C \times T \times H \times W}$, where $N$ is the batch size, $C$ the channel count, $T$ the number of frames, and $H, W$ the spatial height and width. Let $X_t \in \mathbb{R}^{C \times H \times W}$ denote the feature slice at frame $t$.
+
+The standard way to capture temporal context is inserting a $1 \times 3 \times 1$ 1D temporal convolution. For frame $t$, its output feature $Y_t \in \mathbb{R}^{C_{out} \times H \times W}$ is:
+
+$$
+Y_t = \Theta_{-1} X_{t-1} + \Theta_0 X_t + \Theta_{+1} X_{t+1} \tag{1}
+$$
+
+where $\Theta_{-1}, \Theta_0, \Theta_{+1} \in \mathbb{R}^{C_{out} \times C}$ are learnable transformation matrices for the past, current, and future frames. While cheaper than a full 3D convolution, this layer still adds $3 \times C_{out} \times C$ parameters and $3 \times C_{out} \times C \times T \times H \times W$ multiply-accumulate operations.
+
+TSM decomposes the 1D discrete convolution (shown here for kernel size 3):
+
+$$
+y_i = w_{-1} x_{i-1} + w_0 x_i + w_1 x_{i+1} \tag{2}
+$$
+
+into two strict stages:
+
+1. **Shift**: Translate the input sequence along the temporal axis, forming $x_{i}^{-1} = x_{i-1}$ and $x_{i}^{+1} = x_{i+1}$.
+2. **Multiply-Accumulate (MAC)**: Apply linear weighted summation to the shifted features: $y_i = w_{-1} x_{i}^{-1} + w_0 x_i + w_1 x_{i}^{+1}$.
+
+The shift step is pure tensor slicing and memory rearrangement, incurring zero parameters and zero FLOPs; all parameters and arithmetic reside in the MAC step.
+
+Standard residual backbones (such as ResNet) already contain dense 2D spatial convolutions (e.g., $1 \times 1$ and $3 \times 3$ kernels) $W \in \mathbb{R}^{C_{out} \times C \times k \times k}$ that perform linear channel mixing. Rather than adding a separate temporal MAC, TSM fixes the temporal kernel to a **channel permutation** that moves information from neighboring frames into designated channels of the current frame. The subsequent 2D spatial convolution then mixes across time automatically while mixing channels.
+
+Figure 1 from the original paper shows each row as a channel and colors as different timestamps. Without shifting, frame channels remain isolated; offline bidirectional shifting moves part of the channels from both past and future into the current frame; online unidirectional shifting moves channels strictly from the past.
+
+<div style={{display: 'flex', gap: '12px', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1811.08383/assets/shift_ori_3d.svg" style={{width: '100%', height: 'auto'}} /><div>Unshifted</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1811.08383/assets/shift_zero_3d.svg" style={{width: '100%', height: 'auto'}} /><div>Offline Bidirectional</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1811.08383/assets/shift_online_3d.svg" style={{width: '100%', height: 'auto'}} /><div>Online Unidirectional</div></div>
+</div>
+
+In short, **TSM is a $1 \times 3 \times 1$ temporal convolution whose temporal kernel is fixed to a channel permutation**.
+
+## Mathematical Derivation
+
+Section 3 of the original paper presents the intuition without writing out the full block-sparse equivalence. The complete derivation follows.
+
+Partition the channels into three disjoint subsets: past group $G_{-1}$, future group $G_{+1}$, and current group $G_0$, with sizes $|G_{-1}| = \alpha_{-1} C$, $|G_{+1}| = \alpha_{+1} C$, and $|G_0| = (1 - \alpha_{-1} - \alpha_{+1}) C$. The standard configuration uses $\alpha_{-1} = \alpha_{+1} = 1/8$.
+
+For frame $t$, applying TSM produces $\tilde{X}_t \in \mathbb{R}^{C \times H \times W}$:
+
+$$
+\tilde{X}_t = \Big[\, X_{t-1}^{(1 : \alpha_{-1} C)} \;;\; X_{t+1}^{(\alpha_{-1} C + 1 : (\alpha_{-1}+\alpha_{+1})C)} \;;\; X_t^{((\alpha_{-1}+\alpha_{+1})C + 1 : C)} \,\Big] \tag{3}
+$$
+
+where $[\cdot \,;\; \cdot]$ denotes concatenation along the channel dimension.
+
+Next, feed $\tilde{X}_t$ into a 2D convolution layer with weights $W \in \mathbb{R}^{C_{out} \times C \times k \times k}$. Partitioning $W$ along its input channel dimension into three blocks $W = [W_{-1}, W_{+1}, W_0]$—where $W_{-1} \in \mathbb{R}^{C_{out} \times |G_{-1}| \times k \times k}$, $W_{+1} \in \mathbb{R}^{C_{out} \times |G_{+1}| \times k \times k}$, and $W_0 \in \mathbb{R}^{C_{out} \times |G_0| \times k \times k}$—the 2D convolution expands directly to:
+
+$$
+Y_t = W * \tilde{X}_t = W_{-1} * X_{t-1}^{(G_{-1})} + W_{+1} * X_{t+1}^{(G_{+1})} + W_0 * X_t^{(G_0)} \tag{4}
+$$
+
+Comparing Equation $(1)$ and Equation $(4)$ clarifies the constraint:
+
+1. A general temporal convolution (Equation $(1)$) allows every input channel to learn full weights connecting past, current, and future frames.
+2. TSM (Equation $(4)$) enforces a **block-sparse constraint**: temporal weights on group $G_{-1}$ attend only to frame $t-1$, weights on $G_{+1}$ attend only to $t+1$, and the remaining channels attend only to frame $t$.
+
+TSM sacrifices per-channel learnable temporal weights, reducing the temporal kernel to a fixed permutation matrix, and relies on the 2D convolution's channel mixing to aggregate past, current, and future features across output channels. This is how cross-frame interaction emerges with zero added parameters and zero added FLOPs.
+
+## Failure Modes and Engineering Fixes
+
+Applying naive full-channel shifting (Equation $(3)$) across a network degrades rather than improves performance. The authors report two concrete failure modes:
+
+1. **Latency Overhead (Memory Movement)**: Although shifting performs zero arithmetic, moving data in memory is not free. Video activations are large 5D tensors, and frequent slicing/repacking saturates memory bandwidth. Full-channel shifting increases CPU latency by 13.7% and GPU latency by 12.4%.
+2. **Accuracy Drop (Degraded Spatial Modeling)**: Shifting every channel displaces the current frame's own context, damaging the 2D backbone's spatial feature extraction. On Kinetics, naive full-channel shifting drops accuracy by **2.6%** below the pure 2D [TSN](./tsn) baseline.
+
+TSM resolves these two issues with two targeted engineering fixes:
+
+$$
+\begin{array}{c|c}
+\hline
+\text{Failure Mode} & \text{Mitigation} \\
+\hline
+\text{Memory-bandwidth bottleneck, higher latency} & \text{Partial Shift (shift only } 1/4 \text{ of channels)} \\
+\text{Degraded spatial features, accuracy drop} & \text{Residual Shift (insert inside residual branch)} \\
+\hline
+\end{array}
+$$
+
+### Partial Shift
+
+To balance temporal interaction against spatial preservation, TSM shifts only a fraction $\alpha$ of channels ($1/8$ forward, $1/8$ backward, totaling $\alpha = 1/4$) and leaves the remaining $3/4$ unchanged for the current frame.
+
+Experiments show that shifting $1/8$ per direction reduces extra memory overhead to roughly 3%, while a total shifted proportion of $\alpha = 1/4$ achieves peak accuracy.
+
+Although each block shifts only $1/4$ of its channels, **channel remixing across network depth** prevents weak temporal interaction. In ResNet-50, 16 residual blocks each apply $1 \times 1$ dimensionality-reduction and expansion convolutions. Consequently, the first $1/8$ channels entering block $k+1$ are already fully mixed spatial features from block $k$. Across 16 blocks, all channels repeatedly participate in temporal mixing; $1/4$ is only a per-layer budget, not a network-wide ceiling.
+
+### Residual Shift
+
+To prevent spatial representation collapse, TSM places the shift inside the residual branch rather than on the main identity path:
+
+$$
+X_{l+1} = X_l + \mathcal{F}(\text{TSM}(X_l)) \tag{5}
+$$
+
+The identity shortcut preserves all original spatial information from $X_l$ and allows lossless gradient flow. Residual shift consistently outperforms in-place shifting at every shift proportion and avoids accuracy collapse even when shifting 100% of channels. Figure 3 from the original paper contrasts both placements: on the left, shifting before the block discards shifted channels from the current frame; on the right, shifting inside the residual branch keeps the current frame intact on the identity shortcut.
+
+<div style={{display: 'flex', gap: '12px', alignItems: 'flex-start', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1811.08383/assets/shift_inplace_compact.svg" style={{width: '100%', height: 'auto'}} /><div>In-place</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1811.08383/assets/shift_residual_compact.svg" style={{width: '100%', height: 'auto'}} /><div>Residual Shift</div></div>
+</div>
+
+## Receptive Field and Online Streaming Inference
+
+Each TSM module equivalent to a kernel-size-3 temporal convolution expands the effective temporal receptive field by 2.
+
+For ResNet-50 with 16 residual blocks, inserting TSM in every block yields a theoretical maximum temporal receptive field of:
+
+$$
+\text{RF}_T = 2 \times 16 + 1 = 33 \tag{6}
+$$
+
+For typical 8-frame or 16-frame inputs, the first 4 to 8 residual blocks already cover the entire video clip, enabling global temporal aggregation in deeper stages.
+
+### Online Streaming Variant
+
+Offline classification uses bidirectional shifting ($X_{t-1}$ and $X_{t+1}$) to exploit full temporal context. Real-time streaming tasks such as surveillance or human-computer interaction cannot access future frame $X_{t+1}$.
+
+Online TSM addresses this with a unidirectional variant:
+
+- Shift only the first $1/8$ of channels forward from the previous frame ($X_{t-1}^{(1:C/8)}$).
+- Require zero future frames; keep the remaining $7/8$ of channels for the current frame.
+- Maintain a fixed buffer of shape $\mathbb{R}^{(C/8) \times H \times W}$ inside each residual block to cache features from the preceding time step.
+
+For standard ResNet-50, the entire network requires only **$0.9\,\text{MB}$** of historical feature cache, enabling frame-by-frame low-latency streaming inference without recomputing convolutions on past frames. Figure 4 from the original paper illustrates how each frame caches the first $1/8$ channels per block and substitutes them into the next frame.
+
+![Online inference with unidirectional TSM](https://ar5iv.labs.arxiv.org/html/1811.08383/assets/singlesided.png)
+
+## Experiments and Analysis
+
+Table 1 from the original paper provides a direct controlled comparison between TSN and TSM. With identical backbone, training recipe, and preprocessing, **the only variable is whether TSM is inserted into residual blocks**:
+
+$$
+\begin{array}{l|c|cc|c}
+\hline
+\text{Dataset} & \text{Temporal Property} & \text{TSN Baseline (\%)} & \text{TSM (\%)} & \text{Gain } \Delta \text{ (\%)} \\
+\hline
+\text{Kinetics-400} & \text{Appearance/scene dominated} & 70.6 & 74.1 & +3.5 \\
+\text{UCF-101} & \text{Appearance/scene dominated} & 91.1 & 95.3 & +4.2 \\
+\text{HMDB-51} & \text{Moderate temporal dependence} & 64.2 & 73.0 & +8.8 \\
+\text{Something-Something-V1} & \text{Strong temporal causality} & 20.5 & 47.3 & \mathbf{+28.0} \\
+\text{Something-Something-V2} & \text{Strong temporal causality} & 30.4 & 61.7 & \mathbf{+31.3} \\
+\hline
+\end{array}
+$$
+
+The pattern is unambiguous: on Kinetics and UCF-101, where single-frame appearance cues dominate, TSM delivers steady gains of +3.5% to +4.2%. On Something-Something, where reversing or shuffling frame order alters semantics completely, TSM improves accuracy by **+28.0% to +31.3%**—decisive evidence that channel permutation performs effective temporal modeling.
+
+Table 5 compares TSM directly against learnable temporal convolutions (`I3D_replace`) on a single NVIDIA P100 GPU:
+
+$$
+\begin{array}{l|c|c|c}
+\hline
+\text{Method} & \text{FLOPs} & \text{Latency (ms)} & \text{Top-1 Accuracy (\%)} \\
+\hline
+\text{I3D\_replace (learnable } 3\times 1\times 1 \text{ conv)} & 48\,\text{G} & 28.0 & 44.9 \\
+\text{TSM (channel permutation)} & \mathbf{33\,\text{G}} & \mathbf{17.4} & \mathbf{45.6} \\
+\hline
+\end{array}
+$$
+
+Replacing every TSM primitive in the same ResNet-50 backbone with a standard learnable $3 \times 1 \times 1$ temporal convolution worsens latency from $17.4\,\text{ms}$ to $28.0\,\text{ms}$ while lowering accuracy by 0.7%.
+
+This result highlights the hardware reason behind TSM's advantage: **beyond saving theoretical MACs, TSM keeps the entire computation graph on highly optimized 2D convolution paths**, avoiding the extra memory traffic and inefficient kernel scheduling of 3D temporal convolutions.
+
+For edge deployment compiled with TVM, MobileNet-V2 TSM achieves $13.4\,\text{ms}$ per-video latency on a Jetson Nano GPU and $34.5\,\text{ms}$ on a Samsung Galaxy Note8 smartphone.
+
+## Spatio-Temporal Extensions and Critique
+
+Following TSM, subsequent work explored extending channel shifting to spatial dimensions. A prominent example is STSM (Spatio-Temporal Shift Module, MDPI *Mathematics* 2022), which partitions channels into four groups:
+
+- Group 1 shifts forward and backward along time $T$;
+- Group 2 shifts forward and backward along height $H$;
+- Group 3 shifts forward and backward along width $W$;
+- Group 4 remains unshifted.
+
+STSM claims that combining 1D shifts approximates 2D or 3D convolutions. However, its experimental evidence has two major flaws:
+
+First, on Kinetics-400, pure spatial shifting (along $H$ and $W$ only) yields negligible gains over the TSN baseline (72.16%), reaching only 72.25% to 72.56% (+0.1% to +0.4%). This is expected because 2D convolutions already perform full spatial aggregation across neighboring pixels, making extra spatial channel shifts redundant.
+
+Second, the footnote to Table 3 reveals that STSM's headline 75.04% result was obtained by **warm-start fine-tuning from MMAction2's official pre-trained TSM-K400 checkpoint**, whereas baselines were trained from scratch. The +0.6% gain likely reflects an extra epoch of fine-tuning on the same dataset rather than spatial shifting. Moreover, STSM reports no wall-clock latency or throughput measurements, leaving its efficiency claims unsupported.
+
+In the broader lineage, STSM is therefore a spatial footnote to TSM; the core mechanism remains rooted in TSM and earlier 2D spatial shift work.
+
+## Summary
+
+TSM establishes four core takeaways for efficient video understanding:
+
+1. **Zero FLOPs on paper is not free in hardware**: Tensor shifting is pure memory movement, and full-channel shifting saturates memory bandwidth and raises latency. Zero-FLOP operators must be audited with physical latency measurements.
+2. **Decompose convolution into permutation plus outsourced MACs**: Through partial shifting and residual insertion, TSM reduces the temporal kernel to a fixed channel permutation and delegates MACs to existing 2D convolutions.
+3. **Reset the efficiency baseline**: TSM demonstrates that a pure 2D backbone with channel permutation rivals expensive 3D CNNs.
+4. **Minimal online streaming pattern**: Unidirectional shifting with only $0.9\,\text{MB}$ of feature cache enables real-time action recognition on resource-constrained devices.
+
+Together, the first three articles form a clear progression: [TSN](./tsn) achieves efficiency via sparse sampling while discarding order inside averaging; [TRN](./trn) recovers order through top-level relational reasoning; [TSM](./tsm) embeds temporal interaction inside the 2D backbone with zero-FLOP channel shifting. Each step carries an explicit trade-off: TSN loses order, TRN stays at the top with discrete relations, and TSM locks the temporal kernel into a non-learnable permutation.
+
+The next logical step in the shift family is making the permutation **learnable**. [GSM](./gsm) (Sudhakaran et al., CVPR 2020) adds gating on top of channel shifting so the network decides which channels shift and by how much, relaxing TSM's fixed-kernel constraint. An alternative branch models motion differences directly instead of permuting channels, as implemented in [TDN](./tdn) (Wang et al., CVPR 2021).

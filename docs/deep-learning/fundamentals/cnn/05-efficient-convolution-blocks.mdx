@@ -1,0 +1,482 @@
+---
+sidebar_position: 6
+title: "Efficient Convolution Blocks"
+description: "Grouped convolution, depthwise separable convolution, inverted residuals, and ConvNeXt: how each block decomposes standard convolution and what it costs on real hardware."
+---
+
+# Efficient Convolution Blocks
+
+:::info[Scope]
+Building on multi-channel convolution, normalization, and residual connections, this article addresses a question that runs through both modern lightweight and high-performance CNN architectures: in standard multi-channel convolution, spatial local correlation and cross-channel linear combination are tightly coupled, which inflates both the compute cost and the parameter cost. How can a structural decoupling separate the two? Why does changing the channel topology reduce computation so drastically? And how does that reduction progressively give rise to efficient modules such as the MobileNetV2 inverted residual?
+
+The argument follows a technical chain. The first section starts from the compute formula of standard convolution, derives the division of labour between spatial computation and channel combination, and quantifies the parameter count and MACs of standard, grouped, and depthwise convolution. The second section analyses the restriction that grouped convolution imposes on cross-channel information exchange, introduces the depthwise separable convolution (Depthwise Separable Convolution), which fully separates spatial filtering from channel fusion, and states the boundary of its structural assumptions. The third section compares the conventional ResNet residual bottleneck with the MobileNetV2 inverted residual, dissecting the mathematical and representational tasks assigned to the channel expansion layer, the depthwise spatial filter, and the linear bottleneck projection, and explaining why the residual connection must sit between narrow representations. The fourth section moves from classic lightweight networks to modern large-kernel architectures, uses ConvNeXt to explain why depthwise convolution makes the cost structure of a $7\times7$ large kernel affordable, and examines objectively the gap between theoretical FLOPs and measured hardware latency. The appendices at the end of the article give runnable PyTorch structural references for the inverted residual and the ConvNeXt block.
+:::
+
+## The Compute Bottleneck of Standard Convolution and Its Decomposition
+
+Before entering the discussion of efficient structures, the compute breakdown must be established first: where does standard convolution actually spend its computation?
+
+### Coupling of Spatial Computation and Channel Combination
+
+In standard 2D multi-channel convolution (see [convolution layer computation](./convolution-in-cnns)), the convolution kernel carries two fundamentally different responsibilities at the same time:
+
+1. **Spatial local correlation modeling (spatial filtering)**: on each 2D channel plane, a $k \times k$ local sliding window captures the spatial geometry and texture structure between adjacent pixels.
+2. **Cross-channel feature combination (channel mixing)**: at the same spatial position, the features extracted from all input channels are linearly weighted and combined across channels into a new abstract feature.
+
+Both operations are performed in a single step by a four-dimensional weight tensor $W \in \mathbb{R}^{C_{\text{out}} \times C_{\text{in}} \times k \times k}$.
+
+To examine this computational cost quantitatively, the bias terms are ignored and a standard comparison baseline is fixed: the input feature map has size $H \times W$, the input channel count and the output channel count are both $C$, the stride is 1, and the padding keeps the output feature map at the same resolution $H \times W$.
+
+In standard convolution, the scalar computation for any pixel of the output feature map in any output channel requires gathering the values of all $C$ input channels inside the $k \times k$ window and performing $k \times k \times C$ multiply-accumulate operations (MACs, Multiply-Accumulate Operations). When the output feature map contains $C$ channels over $H \times W$ pixels, the compute and parameter cost of the whole operator is:
+
+- **Parameters**:
+   $$\text{Params}_{\text{standard}} = k^2 C^2$$
+- **Multiply-accumulate operations (MACs)**:
+   $$\text{MACs}_{\text{standard}} = H \cdot W \cdot k^2 C^2$$
+
+The formulas show that both the parameter count and the MACs grow **quadratically ($C^2$)** with the channel count $C$. As the network deepens and the channel count expands from 64 through 512 and 1024 up to 2048, the spatial kernel size may remain a small $3 \times 3$, yet the overwhelming majority of the total cost is captured by the fully connected combination along the channel dimension.
+
+### Cost Comparison of Standard, Grouped, and Depthwise Convolution
+
+How is this quadratic burden to be relieved? One direct idea: **relax the fully connected assumption that "every output channel must look at all input channels"**, and change the topological connectivity between the input channels and the output channels.
+
+Academia and engineering developed two representative decoupling paths:
+
+1. **Grouped convolution**: the input channels and the output channels are split into $G$ mutually non-overlapping subgroups, each subgroup performs an independent standard convolution internally, and the connections between groups are completely severed.
+2. **Depthwise convolution**: grouping is pushed to its extreme limit, with group count $G = C$. Every input channel is assigned exactly one dedicated $k \times k$ single-channel 2D convolution kernel, binding channels and kernels strictly one-to-one, and no information flows between channels at this stage.
+
+Under identical input and output conditions (channel count $C$ in both cases, output resolution $H \times W$ in both cases), the theoretical cost of these three operator families is compared:
+
+| Operator type | Parameters (Params) | Multiply-accumulate operations (MACs) | Ratio relative to standard convolution |
+| :--- | :---: | :---: | :---: |
+| **Standard $k\times k$ convolution** | $k^2 C^2$ | $H W k^2 C^2$ | $1$ |
+| **Convolution with $G$ groups** | $\frac{k^2 C^2}{G}$ | $\frac{H W k^2 C^2}{G}$ | $\frac{1}{G}$ |
+| **Depthwise convolution (multiplier of 1)** | $k^2 C$ | $H W k^2 C$ | $\frac{1}{C}$ |
+
+This algebraic comparison reveals an essential fact: **the cliff-like reduction in compute and parameters is not achieved by reducing the number of sampling points of each 2D spatial kernel ($k$ is still 3 or larger), but by thoroughly reorganizing, and even severing, the dense topological connections between channels**.
+
+## From Grouped Convolution to Depthwise Separable Convolution
+
+Severing the connections does reduce computation, but a network representation can never be completed by mutually isolated channels alone. The representational cost brought by the topological cut must be examined, together with how this defect is repaired.
+
+### Group Restrictions and the Blocking of Information Exchange
+
+Grouped convolution was first adopted in AlexNet because of an engineering hardware constraint (a single GTX 580 did not have enough memory, so the model had to be split across two GPUs and computed in parallel). Later, ResNeXt elevated it into a structural prior for increasing the "cardinality" of the network.
+
+In grouped convolution, if the input channels are divided into $G$ groups, the output feature map of group $g$ is generated entirely by the input feature map of group $g$:
+
+$$Y_g = X_g * W_g, \quad g \in \{1, 2, \dots, G\}$$
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph Standard [Standard convolution: fully dense channel connections]
+        direction LR
+        in_std["Input channels (C)"] --> kern_std["C × C dense channel connections<br/>Spatial convolution k×k"] --> out_std["Output channels (C)"]
+    end
+
+    subgraph Grouped [Grouped convolution: information isolation between groups]
+        direction LR
+        in_g1["Input group 1 (C/G)"] --> k_g1["Kernel group 1"] --> out_g1["Output group 1"]
+        in_g2["Input group 2 (C/G)"] --> k_g2["Kernel group 2"] --> out_g2["Output group 2"]
+    end
+
+    subgraph DW_PW [Depthwise separable convolution: space and channels fully decoupled]
+        direction LR
+        dw_in["Input channels (C)"] --> dw_op["Depthwise convolution (G=C)<br/>Pure spatial filtering, independent within each group"] --> dw_mid["Intermediate features (C)"]
+        dw_mid --> pw_op["Pointwise convolution (1×1)<br/>Pure cross-channel linear combination"] --> dw_out["Output channels (C)"]
+    end
+```
+
+The side effect of this topology is immediately visible: **insulating walls are erected between the groups**. If grouped convolutions are stacked consecutively, the features of a given output channel can only ever aggregate cues from the corresponding group of the original input, losing the ability to perceive cross-group global context (ShuffleNet was precisely the one that detected this defect and therefore designed the Channel Shuffle operation, which scrambles the channels through a tensor rearrangement).
+
+When the group count advances to the extreme case $G = C$, namely depthwise convolution, the insulating walls reach their maximum: every channel turns into a purely self-contained spatial smoothing filter, and there is no multiply-accumulate interaction whatsoever between channels.
+
+### Pointwise Convolution Fills the Gap and Depthwise Separable Convolution Emerges
+
+Since depthwise convolution has already completed **spatial local correlation modeling** at extremely low cost while discarding **cross-channel information fusion** entirely, the most natural engineering remedy is to append a minimal operator that is dedicated to cross-channel fusion and performs no spatial traversal.
+
+That operator is the $1 \times 1$ convolution, usually called **pointwise convolution** in the context of lightweight architectures.
+
+- **Depthwise (DW)**: responsible only for spatial filtering, kernel size $k \times k$, computed per channel, producing no cross-channel mixing.
+- **Pointwise (PW)**: responsible only for channel mixing, kernel size $1 \times 1$, applying a dense linear transformation across all channels at every spatial point, producing no spatial neighbourhood aggregation.
+
+The composite unit formed by cascading the two is called **depthwise separable convolution** (first explored by Sifre and Chollet, and established as the backbone standard in MobileNetV1).
+
+The overall cost of this combination is now accounted for quantitatively:
+
+1. **Depthwise stage**: $C_{\text{in}}$ input channels, $C_{\text{in}}$ output channels, kernel size $k \times k$.
+   $$\text{MACs}_{\text{DW}} = H \cdot W \cdot k^2 \cdot C_{\text{in}}$$
+2. **Pointwise stage**: $C_{\text{in}}$ input channels, $C_{\text{out}}$ output channels, kernel size $1 \times 1$.
+   $$\text{MACs}_{\text{PW}} = H \cdot W \cdot 1^2 \cdot C_{\text{in}} \cdot C_{\text{out}}$$
+
+The total cost is the sum of the two:
+
+$$\text{MACs}_{\text{sep}} = H \cdot W \cdot C_{\text{in}} \cdot (k^2 + C_{\text{out}})$$
+
+Setting $C_{\text{in}} = C_{\text{out}} = C$, its compute ratio against standard convolution is:
+
+$$\frac{\text{MACs}_{\text{sep}}}{\text{MACs}_{\text{standard}}} = \frac{H W C (k^2 + C)}{H W k^2 C^2} = \frac{1}{C} + \frac{1}{k^2}$$
+
+Under the common $3 \times 3$ convolution configuration ($k=3$, $k^2=9$), the term $\frac{1}{C}$ becomes negligible once the channel count reaches $C \ge 64$. This means **depthwise separable convolution compresses the computation directly to roughly $\frac{1}{9}$ of standard convolution (that is, about 11%~12% of the compute and parameters)**.
+
+### Representational Assumptions and the Boundary of Validity
+
+Faced with such a dramatic reduction in computation, beginners easily fall into a fatal intuition: is depthwise separable convolution some mathematically equivalent approximation of an arbitrary standard convolution, or a "lossless rewrite"?
+
+The answer is a firm negative: **it is by no means an equivalent implementation, but rather an extremely strong prior constraint imposed on the weight hypothesis space**.
+
+In standard convolution, a point of the output feature map can express a **joint high-order spatial and channel interaction** such as "an edge appears in input channel 1 at the upper left of the current position, while a colour patch appears in input channel 2 at the lower right". Its weight tensor is entirely free in rank.
+
+In depthwise separable convolution, this high-dimensional tensor is forcibly factorized into the outer-product composite of a spatial projection vector and a channel projection vector. It embeds a core assumption: **spatial correlation and channel correlation are largely decoupled from each other**. The network first extracts the local spatial topological structure independently inside each channel, and then assumes that these geometric structures can be combined by linear weighting to form higher-level semantics.
+
+If, at some stage of the feature representation, spatial pixels and channel patterns are inseparably and strongly coupled, the expressive power of depthwise separable convolution hits a ceiling. This is also why blindly replacing standard convolution in networks that pursue extreme accuracy, or in very shallow layers (such as the first convolution layer that directly touches the raw RGB pixels), tends to cause irreversible damage to the representational capacity.
+
+## Inverted Residuals: The Bottleneck Inversion Mechanism of MobileNetV2
+
+Introducing depthwise separable convolution into a residual network topology created a new structural conflict for the architecture designers. Why can the classic hourglass bottleneck of ResNet not be applied directly in lightweight networks? Why does MobileNetV2 instead turn the bottleneck structure "upside down"?
+
+### From the ResNet Classic Bottleneck to the MobileNetV2 Inverted Bottleneck
+
+In [the training of deep CNNs](./training-normalization-residuals), the classic hourglass-shaped residual bottleneck (Bottleneck) of ResNet-50 was discussed:
+
+- **Conventional bottleneck topology (narrow $\to$ wide $\to$ narrow, that is, compress first and restore afterwards)**:
+  The input channels are relatively wide (such as $4C$); first a $1 \times 1$ convolution compresses the channel count to $\frac{1}{4}$ (becoming $C$), an expensive $3 \times 3$ standard convolution is executed on the narrow low-dimensional manifold, and finally a $1 \times 1$ convolution restores the channel count to $4C$. An identity shortcut addition is then performed between the wide $4C$ channels.
+
+This design was extremely clever in the era of standard convolution, because the compute of a standard $3 \times 3$ convolution is proportional to the square of the channel count, so compressing the intermediate channels yields immediate savings in compute.
+
+Once spatial filtering is replaced by depthwise convolution, however, the cost landscape is rewritten entirely: the compute of a depthwise convolution depends only linearly on the channel count ($k^2 C$), with no channel-square term at all. At that point, keeping the intermediate channels narrow saves almost no floating-point operations, while inflicting catastrophic damage on the feature representation.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart TD
+    subgraph ResNet_BN [ResNet classic bottleneck: compress then expand]
+        direction LR
+        r_in["High-dimensional input channels (e.g. 4C)"] --> r_c1["1×1 convolution (compress to C)"]
+        r_c1 --> r_act1["BN + ReLU"]
+        r_act1 --> r_c2["3×3 standard convolution (low-dimensional spatial extraction)"]
+        r_c2 --> r_act2["BN + ReLU"]
+        r_c2 --> r_c3["1×1 convolution (restore to 4C)"]
+        r_c3 --> r_out["High-dimensional element-wise addition (4C)"]
+        r_in --> r_out
+    end
+
+    subgraph MobileNet_IBN [MobileNetV2 inverted bottleneck: expand then compress]
+        direction LR
+        m_in["Compact low-dimensional input (channels C)"] --> m_c1["1×1 expansion layer (expand t times to tC)"]
+        m_c1 --> m_act1["BN + ReLU6"]
+        m_act1 --> m_dw["3×3 Depthwise (rich spatial filtering at high dimension)"]
+        m_dw --> m_act2["BN + ReLU6"]
+        m_dw --> m_c2["1×1 linear bottleneck projection (compress back to C, no ReLU)"]
+        m_c2 --> m_out["Low-dimensional compact element-wise addition (C)"]
+        m_in --> m_out
+    end
+
+    ResNet_BN ~~~ MobileNet_IBN
+```
+
+MobileNetV2 (Sandler et al., 2018) keenly grasped this property and proposed the **inverted residual** (also called MBConv): the hourglass along the channel dimension is turned fully upside down — **narrow at both ends, wide in the middle**.
+
+### Division of Labour Among the Three Core Components Inside the Inverted Residual
+
+The inverted residual block contains three consecutive stages with strictly separated responsibilities:
+
+#### Expansion Layer (1x1 Expansion Convolution)
+
+The module entry receives a compact, narrow-channel (low-dimensional) feature tensor $x \in \mathbb{R}^{C_{\text{in}} \times H \times W}$. The expansion layer uses a set of $1 \times 1$ convolutions to enlarge the channel count by a factor of $t$ ($t$ is typically taken as 6, called the expansion factor), producing a feature tensor with $t C_{\text{in}}$ channels.
+
+- **Task**: break the capacity bottleneck of the low dimension, and provide a sufficiently ample representation space for the high-order nonlinear spatial transformation that is about to occur.
+
+#### Spatial Filtering Layer (Depthwise Convolution)
+
+A channel-aligned $3 \times 3$ depthwise convolution is executed in the $t$-times expanded high-dimensional channel space (for example 144 or 192 dimensions).
+
+- **Task**: fully mine rich spatial context features on the high-dimensional tensor. Because the compute of a depthwise operator is only linearly proportional to the channel count, spatial filtering at high dimension remains entirely affordable in engineering terms.
+
+#### Linear Projection Layer (1x1 Linear Bottleneck Projection)
+
+A $1 \times 1$ convolution re-tightens the feature channel count, reducing it to the target low-dimensional size $C_{\text{out}}$.
+
+- **Task**: project the extracted spatial features back into a compact, low-dimensional feature subspace, serving as the compact representation passed across modules.
+- **Core operator detail: the nonlinear activation is removed (linear bottleneck)**. Note the end of this layer: a conventional convolution layer is followed by ReLU, but here, **no nonlinear activation is attached after the projection at all**, and the linear features are emitted directly.
+
+### Why the Linear Bottleneck and the Narrow Residual Connection Are Mandatory
+
+Why must this layer be "linear"? Why must the residual connection be built between narrow representations? This touches a key mathematical understanding of manifold degradation in deep networks.
+
+#### ReLU Collapse Under Dimensionality Compression (Manifold Collapse)
+
+Although the feature manifold of a neural network exists in a high-dimensional tensor space, the subspace that actually carries valid task information can often be compactly embedded into a low-dimensional manifold.
+
+The nonlinear mapping rule of the ReLU activation is $f(z) = \max(0, z)$. For coordinates falling in the non-negative range it preserves the linear mapping; for coordinates falling in the negative range it collapses the signal entirely to zero.
+
+When the features live in a high-dimensional tensor space (such as the $tC$ channels after expansion), even if some dimensions are zeroed out by ReLU, the remaining large number of dimensions still has enough capacity to preserve the complete topology of the manifold; however, **if a strong nonlinear clipping ReLU is applied again after compression into a compact low-dimensional space (such as compressing back to $C$ channels), then once a large number of neurons are deactivated, part of the manifold's dimensions is irreversibly flattened, which triggers an irrecoverable loss of representational information**.
+
+The MobileNetV2 authors demonstrated this explicitly through numerical simulation: when a low-dimensional manifold passes through a nonlinear operator, the fewer the channels, the more severe the information loss caused by the collapse of the manifold; nonlinearity is a safe and beneficial feature extractor only when the feature space dimension is sufficiently high. Consequently, after the projection layer that forcibly compresses high-dimensional features back into a compact low-dimensional space, the activation function must be removed to preserve a **purely linear output**.
+
+#### Why the Residual Connection Sits Between Narrow Channels
+
+In the conventional ResNet, the residual addition happens between wide channels (such as 256 and 512 dimensions); in the inverted residual, the identity residual addition is strictly connected between the narrow channels at both ends (such as 32 and 64 dimensions).
+
+This choice fundamentally reshapes the functional role of the residual topology:
+
+- **Narrow channels carry the "bottleneck abstract representation" across blocks**: what the backbone transmits is always a highly compact, low-dimensional manifold free of nonlinear destruction, which greatly reduces the memory footprint of the features flowing between layers.
+- **The wide branch carries the "nonlinear feature exploration" within a layer**: every residual computation amounts to "expanding a compact representation to explore nonlinear high-order features, refining them through spatial filtering, and then compressing the residual increment and adding it back to the compact representation".
+
+This constitutes the mathematical and systemic self-consistency of the inverted residual: **high-dimensional space secures the capacity for nonlinear filtering, low-dimensional linear projection protects the feature manifold from destruction, and the narrow connection builds a globally efficient identity gradient highway**.
+
+## From Lightweight Design to Modern Large-Kernel Architectures: Lessons from ConvNeXt
+
+As mobile architectures expanded into desktop and general-purpose vision backbones, modern computer vision underwent a reversed flow in its understanding of convolution: how did the once-marginalized efficient block technology give rise to modern purely convolutional architectures that measure up to the Vision Transformer (ViT)?
+
+### How Spatial-Channel Decoupling Restructures the Cost of Large Kernels
+
+In traditional classical convolutional networks, researchers had already formed a deeply rooted technical rule: **avoid using spatial convolution kernels larger than $3 \times 3$ whenever possible**. VGG argued this clearly: stacking two $3 \times 3$ convolutions yields exactly the same effective receptive field as a single $5 \times 5$ convolution, but the former has only $\frac{2 \times 3^2}{5^2} = \frac{18}{25} = 72\%$ of the parameters and compute of the latter, and it adds one more nonlinear activation. Consequently, for nearly the following decade the mainstream architectures were dominated almost entirely by $3 \times 3$ standard convolutions.
+
+This golden rule that "small kernels beat large kernels" was nevertheless broken completely once depthwise separable convolution appeared.
+
+Compare the **absolute compute increment** of a standard convolution kernel and of a depthwise convolution kernel when the size grows from $3 \times 3$ to $7 \times 7$:
+
+- **The overhead of growing a standard convolution kernel to $7 \times 7$**:
+   $$\text{MACs} = H W \times 7^2 \times C^2 = 49 H W C^2$$
+   When the channel count is $C = 512$, this value is astronomical and hardware can barely sustain it.
+- **The overhead of growing a depthwise convolution kernel to $7 \times 7$**:
+   $$\text{MACs} = H W \times 7^2 \times C = 49 H W C$$
+
+In a depthwise operator, the additional overhead introduced by growing the kernel area by 5.4 times (from 9 to 49) is only a first-order term multiplied by the single channel count $C$! When $C = 512$, the compute of $49 \times 512$ is less than a tenth of the $1 \times 1$ pointwise projection that immediately follows in the network (whose overhead is $1 \times 1 \times 512 \times 512 = 262,144$).
+
+**Conclusion**: once the spatial convolution is confined to independent computation inside a single channel (depthwise), **the cost of acquiring a large spatial receptive field is decoupled completely at the compute level**. The network can directly use a $7 \times 7$ or even larger convolution kernel at extremely low cost, establishing broad spatial context interaction within a single layer, instead of accumulating it slowly through the cascade of dozens of tiny receptive fields.
+
+### Operator Scheduling Rearrangement Inside the ConvNeXt Block
+
+ConvNeXt (Liu et al., 2022) is the representative modern CNN that pushes this understanding to its extreme. Borrowing the topological idea of Swin Transformer, which restricts attention to local windows and fuses channels early, it rebuilds the conventional ResNet bottleneck through drastic surgery:
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart TD
+    subgraph ResNet50_Block [ResNet-50 conventional bottleneck]
+        direction LR
+        rn_in["Input (channels C)"] --> rn_pw1["1×1 convolution (compress to C/4)"]
+        rn_pw1 --> rn_bn1["BN + ReLU"]
+        rn_bn1 --> rn_dw["3×3 standard convolution (channels C/4)"]
+        rn_dw --> rn_bn2["BN + ReLU"]
+        rn_bn2 --> rn_pw2["1×1 convolution (expand back to C)"]
+        rn_pw2 --> rn_bn3["BN"]
+        rn_bn3 --> rn_add["Addition + ReLU"]
+        rn_in --> rn_add
+    end
+
+    subgraph ConvNeXt_Block [ConvNeXt modernized convolution block]
+        direction LR
+        cn_in["Input (channels C)"] --> cn_dw["7×7 Depthwise convolution (channels C)<br/>Spatial filtering placed first"]
+        cn_dw --> cn_ln["LayerNorm (channel dimension)"]
+        cn_ln --> cn_pw1["1×1 linear projection (expand 4 times to 4C)"]
+        cn_pw1 --> cn_gelu["GELU activation"]
+        cn_pw1 --> cn_pw2["1×1 linear projection (compress back to C)"]
+        cn_pw2 --> cn_add["Pure identity addition (no post-activation)"]
+        cn_in --> cn_add
+    end
+
+    ResNet50_Block ~~~ ConvNeXt_Block
+```
+
+The ConvNeXt block gives the modern standard answer to the scheduling order of efficient modules:
+
+1. **Large-kernel depthwise operator first**: unlike MobileNet, which first expands through $1 \times 1$ and only then applies depthwise, ConvNeXt directly uses a $7 \times 7$ depthwise convolution at the very entry of the module to complete the global aggregation of spatial information. Because the input has not been expanded yet, the large-kernel computation on the relatively narrow channels is extremely efficient;
+2. **Channel expansion and restoration of the inverted residual structure**: immediately after, a $1 \times 1$ convolution enlarges the channel count by 4 times (similar to the FFN structure of Transformers), passes through the smooth GELU nonlinear activation, and then a second $1 \times 1$ convolution compresses the channel dimension precisely back to the original size;
+3. **Drastic simplification of normalization and activation functions**: the whole block retains only one LayerNorm and one GELU, abandoning entirely the traditional habit of stacking nonlinearities layer by layer, which guarantees the smooth forward propagation of information through the entire block.
+
+### The FLOPs Trap: The Gap Between Theoretical Compute and Real Hardware Latency
+
+After discussing all these refined operator decoupling designs, rigorous engineers must face the core contradiction of engineering deployment head-on: **a lower theoretical floating-point operation count (FLOPs / MACs) never guarantees faster execution on real physical silicon**.
+
+Many beginners commonly assume that as soon as every standard convolution in the network is replaced wholesale by a depthwise separable convolution and the FLOPs drop to one tenth of the original, the inference speed of the model must be ten times faster. Measurements on mobile GPUs, NPUs, and even general-purpose data-centre GPUs often show the opposite: the latency rises instead of falling, or the speedup falls far short of the theoretical expectation.
+
+This phenomenon is called the "FLOPs trap". The physical roots of this gap include:
+
+#### Memory Access Cost (MAC) and Arithmetic Intensity
+
+According to the Roofline model of hardware architecture, the throughput bottleneck of an operator depends on the **arithmetic intensity** — the number of floating-point operations executable per byte of memory data throughput (FLOPs / Byte):
+
+$$\text{Arithmetic Intensity} = \frac{\text{Floating-point Operations (FLOPs)}}{\text{Memory Traffic (Bytes)}}$$
+
+- **Standard $1 \times 1$ convolution and GEMM**: possess extremely high arithmetic intensity. After the matrices are reordered, every weight loaded into the on-chip high-speed cache (SRAM / Cache) is reused continuously across a large number of feature pixels, and the hardware can saturate its vector multiply-accumulate units (such as Tensor Core); the operator is bound by the compute ceiling (Compute-Bound);
+- **Depthwise convolution**: each channel owns only an independent $k \times k$ parameters, so the weight reuse rate is extremely low, while the output features must be written back to the off-chip memory (DRAM) in full. Its arithmetic intensity is extremely low, which leaves the compute units starving for data during most clock cycles, entirely bound by the memory bandwidth ceiling (Memory-Bound).
+
+#### Operator Launch Overhead and Fragmentation (Kernel Launch Overhead)
+
+Decomposing a single standard convolution layer into "depthwise + pointwise", or into the three consecutive operators inside an inverted residual, multiplies the operator count in the computation graph. On a GPU, every tiny operator call introduces a kernel launch, a memory allocation, and a synchronization overhead at the driver level. A dense cascade of many lightweight small kernels consumes a large amount of the hardware time on pipeline scheduling overhead alone.
+
+#### The Pragmatic Correction in Modern Industrial Architectures: Fused-MBConv
+
+Precisely because of the awareness of this inherent divergence between theoretical compute and hardware throughput, Google made a highly pragmatic engineering turn in the subsequent EfficientNetV2 (Tan & Le, 2021):
+
+In the first few shallow stages of the network, the feature map resolution is very high ($H, W$ are extremely large) while the channel count is relatively small, and at that point the memory-access bottleneck and the data-movement overhead brought by depthwise convolution are extremely costly.
+
+EfficientNetV2 abandons the depthwise structure in these stages entirely and switches to **Fused-MBConv** — merging the $1 \times 1$ expansion convolution and the following spatial convolution back into a single standard $3 \times 3$ convolution, followed by a $1 \times 1$ projection:
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph MBConv [Conventional MBConv: separated operators but heavy memory traffic]
+        direction LR
+        in1["Input"] --> pw1["1×1 expansion"] --> dw["3×3 Depthwise"] --> pw2["1×1 projection"] --> out1["Output"]
+    end
+
+    subgraph Fused_MBConv [Fused-MBConv: operator fusion for memory locality]
+        direction LR
+        in2["Input"] --> f_conv["3×3 standard convolution (channel expansion + spatial filtering in one step)"] --> f_pw["1×1 projection"] --> out2["Output"]
+    end
+```
+
+Although this adjustment slightly increases the theoretical FLOPs, the actual training speed and inference throughput on physical GPUs and TPUs improve by 2 to 3 times. It establishes the correct engineering view of architecture: **the efficiency of a convolution block must be judged by weighing parameter freedom, theoretical computational complexity, on-chip memory access cost, and the tensor parallelism characteristics of the underlying hardware together, and never by deciding blindly on the paper FLOPs number alone**.
+
+## Summary
+
+The evolution of efficient convolution blocks is, in essence, a continuous deconstruction and reconstruction of the multi-dimensional hypothesis space of standard convolution:
+
+1. **Starting contradiction**: standard convolution forcibly couples spatial geometric aggregation with cross-channel combination inside a single four-dimensional tensor, causing the compute overhead to explode quadratically with the channel count;
+2. **Grouping and depthwise**: by severing the connections between channels entirely, the spatial computation cost is reduced to linear; the $1 \times 1$ pointwise convolution then takes over cross-channel fusion, and the combination forms the depthwise separable convolution, which sharply reduces the theoretical overhead;
+3. **The justification of the inverted residual**: the hourglass must be inverted — depthwise spatial computation is unfolded on the wide channels to preserve the capacity for high-order nonlinear representations; a linear projection (linear bottleneck) is used on the narrow channels to avoid the truncation collapse of the feature manifold in low-dimensional space; and a residual connection is established between the compact narrow representations to optimize the global memory footprint and the information flow;
+4. **Modern evolution and engineering boundary**: spatial-channel decoupling makes the compute cost of large kernels (such as $7 \times 7$) extremely low, directly giving rise to the modern ConvNeXt block; but during deployment the "FLOPs trap" must be guarded against, weighing the theoretical decoupling against operator fusion in combination with the memory access overhead and the hardware parallelism characteristics.
+
+---
+
+## Appendix A: Canonical MobileNetV2 Inverted Residual Implementation
+
+This appendix provides a PyTorch implementation of the inverted residual module that strictly follows the MobileNetV2 specification, so that readers can verify against it the channel flow across the three internal stages, the activation-free property of the linear bottleneck, and the establishment of the residual shortcut under stride conditions.
+
+```python title="Appendix A"
+import torch
+import torch.nn as nn
+
+class InvertedResidual(nn.Module):
+    """
+    MobileNetV2 Inverted Bottleneck (MBConv) Block
+    
+    Args:
+        inp: number of input channels
+        oup: number of output channels
+        stride: spatial stride, 1 or 2
+        expand_ratio: internal channel expansion ratio t (typically 6)
+    """
+    def __init__(self, inp: int, oup: int, stride: int, expand_ratio: int = 6):
+        super().__init__()
+        self.stride = stride
+        assert stride in [1, 2], "stride must be 1 or 2"
+        
+        hidden_dim = int(round(inp * expand_ratio))
+        # The pure identity residual shortcut is only built when the stride is 1 and the input/output channels match
+        self.use_res_connect = self.stride == 1 and inp == oup
+
+        layers = []
+        # Stage 1: 1x1 expansion layer (this step is skipped when expand_ratio == 1)
+        if expand_ratio != 1:
+            layers.extend([
+                nn.Conv2d(inp, hidden_dim, kernel_size=1, bias=False),
+                nn.BatchNorm2d(hidden_dim),
+                nn.ReLU6(inplace=True)
+            ])
+
+        # Stage 2: 3x3 depthwise spatial convolution
+        layers.extend([
+            nn.Conv2d(
+                hidden_dim, hidden_dim, kernel_size=3, stride=stride,
+                padding=1, groups=hidden_dim, bias=False
+            ),
+            nn.BatchNorm2d(hidden_dim),
+            nn.ReLU6(inplace=True)
+        ])
+
+        # Stage 3: 1x1 linear bottleneck projection layer (note: absolutely no nonlinear activation function!)
+        layers.extend([
+            nn.Conv2d(hidden_dim, oup, kernel_size=1, bias=False),
+            nn.BatchNorm2d(oup)
+        ])
+
+        self.conv = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_res_connect:
+            return x + self.conv(x)
+        else:
+            return self.conv(x)
+
+if __name__ == "__main__":
+    # Self-check 1: stride 1 with matching channels, triggers the residual addition
+    block_stride1 = InvertedResidual(inp=32, oup=32, stride=1, expand_ratio=6)
+    x = torch.randn(2, 32, 56, 56)
+    out1 = block_stride1(x)
+    assert out1.shape == (2, 32, 56, 56), f"expected output (2, 32, 56, 56), got {out1.shape}"
+
+    # Self-check 2: stride 2 downsampling, skips the residual addition
+    block_stride2 = InvertedResidual(inp=32, oup=64, stride=2, expand_ratio=6)
+    out2 = block_stride2(x)
+    assert out2.shape == (2, 64, 28, 28), f"expected output (2, 64, 28, 28), got {out2.shape}"
+    print("MobileNetV2 InvertedResidual module self-check passed.")
+```
+
+## Appendix B: Reference Implementation of the Modern ConvNeXt Block
+
+This appendix gives the core implementation of the ConvNeXt block, demonstrating at a glance the canonical usage of the large-kernel depthwise prefix, the inverted residual expansion, and the channel-wise LayerNorm.
+
+```python title="Appendix B"
+import torch
+import torch.nn as nn
+
+class ConvNeXtBlock(nn.Module):
+    """
+    Canonical implementation of the ConvNeXt Block
+    
+    Args:
+        dim: input/output channel dimension
+        drop_path: stochastic depth drop probability
+        layer_scale_init_value: initial value of the learnable layer-scale parameter
+    """
+    def __init__(self, dim: int, drop_path: float = 0.0, layer_scale_init_value: float = 1e-6):
+        super().__init__()
+        # 1. 7x7 large-kernel depthwise convolution prefix (spatial aggregation)
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        
+        # 2. Normalization uses LayerNorm (statistics over the channel dimension)
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        
+        # 3. 1x1 pointwise expansion and compression (like a Transformer MLP, expansion ratio fixed at 4)
+        self.pwconv1 = nn.Linear(dim, 4 * dim)
+        self.act = nn.GELU()
+        self.pwconv2 = nn.Linear(4 * dim, dim)
+        
+        # Layer Scale
+        self.gamma = nn.Parameter(layer_scale_init_value * torch.ones((dim,)), 
+                                  requires_grad=True) if layer_scale_init_value > 0 else None
+        self.drop_path = nn.Identity() # simplified here, can be wired to torchvision.ops.StochasticDepth
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_tensor = x
+        
+        # Spatial depthwise
+        x = self.dwconv(x)
+        
+        # Convert to (N, H, W, C) to use PyTorch's efficient native LayerNorm
+        x = x.permute(0, 2, 3, 1)
+        x = self.norm(x)
+        x = self.pwconv1(x)
+        x = self.act(x)
+        x = self.pwconv2(x)
+        
+        if self.gamma is not None:
+            x = self.gamma * x
+            
+        # Convert back to (N, C, H, W)
+        x = x.permute(0, 3, 1, 2)
+        
+        # Pure identity shortcut addition
+        return input_tensor + self.drop_path(x)
+
+if __name__ == "__main__":
+    block = ConvNeXtBlock(dim=96)
+    x = torch.randn(2, 96, 56, 56)
+    out = block(x)
+    assert out.shape == (2, 96, 56, 56), f"expected output (2, 96, 56, 56), got {out.shape}"
+    print("ConvNeXtBlock module self-check passed.")
+```

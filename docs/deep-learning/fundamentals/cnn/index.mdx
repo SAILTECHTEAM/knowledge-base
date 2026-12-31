@@ -1,0 +1,92 @@
+---
+sidebar_position: 1
+title: "Overview"
+description: "A structured tour of convolutional neural networks: from the mathematics of convolution to network assembly, training, data preparation, and regularization."
+---
+
+# Overview
+
+Convolutional neural networks (CNNs) remain the default architecture for image understanding. The architecture looks simple — a stack of convolution, normalization, and activation layers, followed by a head that turns a feature map into class scores — but every one of those components carries a design decision with a measurable cost and a specific failure mode. A $3 \times 3$ convolution instead of a $5 \times 5$ one changes the receptive field growth rate; a strided convolution instead of pooling changes the aliasing behaviour; a residual connection changes the gradient landscape that the optimizer has to traverse.
+
+This series works through that decision space in dependency order. It starts from the mathematics of convolution and ends at the training pipeline that surrounds it, with each article answering one question and handing the answer to the next one. The intended reading order is sequential; the articles cross-reference each other where a later topic depends on an earlier one.
+
+:::tip[Foundation]
+The original note that this series is derived from is available as [📄 CNN Note](/files/cv/CNN_Note_v2.pdf). The pages below are a restructured edition of that note, with the material reorganized around the dependency chain described in the series map.
+:::
+
+## Series Map
+
+### Part 1: The Convolution Operator
+
+Covers what a convolutional layer actually computes, and how that computation reaches the hardware.
+
+- [Convolution in CNNs](./convolution-in-cnns) — where the convolution formula comes from, why implementations compute cross-correlation, what local connectivity and weight sharing buy, how multi-channel convolution is organized, and how receptive fields grow with depth. Ends with dilated and deformable convolution, which change *where* a kernel samples.
+- [Programming Convolution](./convolution-implementation) — the same formula as executable code: a seven-fold loop, `im2col` + GEMM, implicit GEMM, and the tiling and shared-memory hierarchy that makes convolution fast on a GPU. Closes with the Roofline model and benchmark evidence that FLOPs alone do not predict latency.
+
+### Part 2: Building Features
+
+Covers the operators that turn a stack of convolutions into usable representations.
+
+- [Downsampling in CNNs](./downsampling-in-cnns) — why spatial resolution must drop, how pooling and strided convolution differ, why downsampling aliases, and why anti-aliasing filtering has to precede extraction.
+- [Classification Heads](./classification-heads) — from spatial feature maps to class scores: flattening, fully connected layers, SPP versus GAP, and how CAM recovers a spatial explanation from a classification result.
+- [Efficient Convolution Blocks](./efficient-convolution-blocks) — grouped convolution, depthwise separable convolution, and the inverted residual, plus what ConvNeXt changed when large kernels came back.
+- [Channel Attention](./channel-attention) — the Squeeze-and-Excitation block as dynamic per-channel gating, its parameter and compute accounting, and where it embeds in efficient backbones.
+- [Multi-Scale Feature Fusion](./multi-scale-feature-fusion) — alignment before fusion, the three fusion operators, and the path from FPN through PANet to BiFPN.
+
+### Part 3: Assembling and Training the Network
+
+Covers how blocks become a network, and how that network is optimized.
+
+- [Training Deep CNNs](./training-normalization-residuals) — the normalization families and what each one actually averages over, the degradation problem, and how the residual topology shapes gradient flow.
+- [From Convolution Blocks to Full Networks](./network-stage-design-and-scaling) — stem, stages, and head; the three degrees of freedom in model scaling; and how compound scaling interacts with real hardware throughput.
+
+### Part 4: The Training Pipeline
+
+Covers everything around the network that determines whether the result means anything.
+
+- [Data Preparation](./data-preparation) — what each split measures, how information leakage happens, how images become tensors, and which augmentations a task actually justifies.
+- [Regularization](./regularization) — diagnosing overfitting before regularizing, L2 regularization versus weight decay, dropout and stochastic depth, early stopping, and ablation-driven selection.
+
+## Learning Path
+
+| Article | Core Question | Prerequisite |
+| :--- | :--- | :--- |
+| [Convolution in CNNs](./convolution-in-cnns) | What does a convolutional layer compute, and why? | Linear algebra and basic signal processing |
+| [Programming Convolution](./convolution-implementation) | How does the formula reach the hardware? | Matrix multiplication and GPU memory hierarchy |
+| [Downsampling in CNNs](./downsampling-in-cnns) | When and how should resolution drop? | Convolution and receptive fields |
+| [Classification Heads](./classification-heads) | How do spatial features become class scores? | Spatial aggregation operators |
+| [Efficient Convolution Blocks](./efficient-convolution-blocks) | How is the cost of a convolution decomposed? | Multi-channel convolution and FLOPs accounting |
+| [Channel Attention](./channel-attention) | What can a global summary add over a local receptive field? | Global average pooling and gating |
+| [Multi-Scale Feature Fusion](./multi-scale-feature-fusion) | How are features from different resolutions combined? | Backbone hierarchy and upsampling |
+| [Training Deep CNNs](./training-normalization-residuals) | Why does depth hurt before it helps? | Optimization and gradient flow |
+| [From Convolution Blocks to Full Networks](./network-stage-design-and-scaling) | How are blocks assembled and scaled? | Residual blocks and normalization |
+| [Data Preparation](./data-preparation) | What data does the model see, and what does it prove? | Dataset design and evaluation methodology |
+| [Regularization](./regularization) | How is overfitting diagnosed and treated? | Training dynamics and validation protocol |
+
+## Where This Series Connects
+
+The CNN series is the foundation layer of the vision material in this knowledge base. Two detection series build directly on it:
+
+- [Analyzing the YOLO Series](../../cv/object-detection/yolo-series) — how single-stage detectors evolved, and how backbone, neck, and head design decisions propagate into detection accuracy and latency.
+- [Deconstructing Object Detection](../../cv/object-detection/deconstruction) — the component-level analysis of detection systems, from prediction carriers to neck architecture.
+
+Topics that appear in both series — feature pyramids, residual backbones, normalization, and attention — are covered from the CNN perspective here and from the detection perspective there.
+
+## Reference Papers
+
+- K. Fukushima, *Visual Feature Extraction by a Multilayered Network of Analog Threshold Elements* (1969) — the original neocognitron, the direct ancestor of the convolutional layer.
+- Y. LeCun, L. Bottou, Y. Bengio, and P. Haffner, *Gradient-Based Learning Applied to Document Recognition* (1998) — backpropagation through a convolutional network at scale.
+- A. Krizhevsky, I. Sutskever, and G. E. Hinton, *ImageNet Classification with Deep Convolutional Neural Networks* (2012) — the GPU-trained deep CNN that established the architecture.
+- K. Simonyan and A. Zisserman, *Very Deep Convolutional Networks for Large-Scale Image Recognition* (2014) — depth from stacked $3 \times 3$ convolutions.
+- C. Szegedy et al., *Going Deeper with Convolutions* (2014) — Inception and multi-branch feature extraction.
+- K. He et al., *Deep Residual Learning for Image Recognition* (2015) — residual connections and the degradation problem.
+- S. Ioffe and C. Szegedy, *Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift* (2015) — normalization inside the residual branch.
+- A. G. Howard et al., *MobileNets: Efficient Convolutional Neural Networks for Mobile Vision Applications* (2017) — depthwise separable convolution.
+- M. Sandler et al., *MobileNetV2: Inverted Residuals and Linear Bottlenecks* (2018) — the inverted residual block.
+- J. Hu, L. Shen, and G. Sun, *Squeeze-and-Excitation Networks* (2018) — channel attention as dynamic gating.
+- T.-Y. Lin et al., *Feature Pyramid Networks for Object Detection* (2017) — multi-scale feature fusion.
+- S. Woo et al., *CBNet: A Combined Bottom-up and Top-down Feature Pyramid Network* (2019) — bidirectional fusion in PANet.
+- M. Tan et al., *EfficientDet: Scalable and Efficient Object Detection* (2019) — weighted bidirectional fusion in BiFPN.
+- T. Xiao et al., *Revisiting MobileNetV2 for Image Classification* (2023) — ConvNeXt and the return of large kernels.
+- T. Ho and E. Basri, *DropBlock: A regularization method for convolutional networks* (2019) — structured dropout for convolutional feature maps.
+- G. Huang et al., *Deep Networks with Stochastic Depth* (2016) — stochastic depth on residual branches.

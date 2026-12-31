@@ -1,0 +1,433 @@
+---
+sidebar_position: 10
+title: "From Convolution Blocks to Full Networks"
+description: "Stem, stages, and head: how a backbone is assembled from convolution blocks, and how width, depth, and resolution scale the compute budget."
+---
+
+# From Convolution Blocks to Full Networks
+
+:::info[Scope]
+Building on the convolution operator, downsampling, the classification head, efficient convolution blocks, channel attention, and residual normalization, this article addresses a core systems-engineering question that runs through modern CNN architecture design: once the efficient building blocks are available — bottleneck residual blocks, inverted residual blocks, ConvNeXt blocks — how should they be assembled into a complete backbone network with a clear hierarchy and a balanced compute budget?
+
+The article follows a technical logic chain. The first part defines the macro partitioning paradigm of modern CNN backbones, detailing the respective responsibilities of the input-side stem, the main stages, and the output-side head, and gives an end-to-end tensor shape trace table for a standard input. The second part decomposes the three core degrees of freedom of model scaling — width (channel count), depth (block repetition), and input resolution — analyzing what each of them changes about the properties of the representation space, together with the logic of depth allocation across stages. The third part derives, from first principles, the theoretical scaling law of the whole-network compute budget (FLOPs) under dominant dense convolution and depthwise separable convolution, exposing the structural boundaries that different convolution operators impose on channel dependency. The fourth part explores EfficientNet's compound scaling method, analyzing the design intent behind multi-dimensional joint scaling under a fixed grid constraint, and objectively distinguishing the complex gap between theoretical FLOPs, parameter count, and real hardware throughput latency. The appendix provides a runnable PyTorch backbone reference implementation with a configurable stem, multi-stage organization, and compound scaling coefficients.
+:::
+
+The previous chapters dismantled the key micro components inside a convolutional neural network one by one: multi-channel spatial convolution ([convolution in CNNs](./convolution-in-cnns)), spatial downsampling operators ([downsampling in CNNs](./downsampling-in-cnns)), the feature classification head ([classification heads in CNNs](./classification-heads)), depthwise separable and inverted residual modules ([efficient convolution blocks in CNNs](./efficient-convolution-blocks)), the channel attention mechanism ([channel attention in CNNs](./channel-attention)), and deep residual topology with normalization ([training of deep CNNs](./training-normalization-residuals)).
+
+With these high-performance building blocks in hand, a key macro question now stands in front of algorithm engineers: **how should these modules be organized?**
+
+Simply chaining dozens of convolution blocks in a linear sequence without restraint makes the network hard to train and burns through its compute at inappropriate spatial levels. After more than a decade of evolution, modern deep learning has settled on a clear and general law for backbone organization: **staged (stage-wise) hierarchical feature extraction, and model scaling based on an explicit compute budget**.
+
+The purpose of this article is not to survey the history of famous networks across eras, but to answer the "know-why" and "know-how" of macro topology organization from the first principles of compute efficiency and representation hierarchy.
+
+---
+
+## Macro Partitioning of a Network: Stem, Stages, and Head
+
+Whether classic ResNet and RegNet, lightweight MobileNet and EfficientNet, or modern ConvNeXt, the internal convolution block topologies differ in their own ways, but at the macro level modern visual backbones are almost without exception decomposed into three parts with clearly bounded functions: **Stem (input root)**, **Stages (main staged feature extraction)**, and **Head (task prediction head)**.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph Macro ["Macro three-part organization of a modern CNN backbone"]
+        direction LR
+        in_img["Raw input image<br/>(3, H, W)"] --> stem["1. Stem (input root)<br/>Rapid downsampling (usually 4×)<br/>Channel expansion (e.g. 3 → 64/96)"]
+        stem --> s1["Stage 1<br/>stride=4 (kept)<br/>Repeat B1 blocks"]
+        s1 --> ds1["Cross-stage downsampling 2×<br/>Channel doubling"]
+        ds1 --> s2["Stage 2<br/>stride=8<br/>Repeat B2 blocks"]
+        s2 --> ds2["Cross-stage downsampling 2×<br/>Channel doubling"]
+        ds2 --> s3["Stage 3 (main compute region)<br/>stride=16<br/>Repeat B3 blocks"]
+        s3 --> ds3["Cross-stage downsampling 2×<br/>Channel doubling"]
+        ds3 --> s4["Stage 4<br/>stride=32<br/>Repeat B4 blocks"]
+        s4 --> head["3. Head (prediction head)<br/>GAP + linear classifier / Neck interface"]
+    end
+```
+
+### Functional Roles and Compute Division of the Three Parts
+
+The three parts carry distinctly different responsibilities across the overall forward data flow:
+
+1. **Stem (input side)**:
+   The input image is a raw three-channel RGB tensor with an extremely large spatial resolution (e.g. $224 \times 224$ or larger). Stacking dense residual blocks directly at the original size means the huge spatial grid instantly swallows memory bandwidth and compute. The sole mission of the stem is to act as a "resistance-reduction buffer": within a very short stack of layers it rapidly reduces the spatial resolution to a reasonable range (modern networks usually perform a 4× downsampling in one step, producing an output stride of 4), while mapping the raw color information onto a wider set of initial channel features (e.g. 64, 96, or 128). In [downsampling in CNNs](./downsampling-in-cnns), ResNet's $7\times7$ strided convolution followed by pooling was compared against ConvNeXt's $4\times4$ patchify convolution; both implementations target an output stride of 4;
+2. **Stages (main feature extraction body)**:
+   This is the core body of the backbone, usually built as a cascade of 4 consecutive stages (Stage 1 to Stage 4). Each stage is strictly homogeneous internally: **within the same stage, the spatial resolution and channel dimension of the feature map stay exactly constant, and the network deepens feature extraction purely by repeatedly stacking the same basic convolution block** (such as a Bottleneck block or a ConvNeXt block). Between two adjacent stages, a cross-stage downsampling transition layer (downsample layer) is inserted, which normally halves the spatial resolution (height and width each divided by 2) and doubles the channel count (or scales it proportionally);
+3. **Head (task prediction output side)**:
+   Once the feature map has passed through 4 stages of continuous abstraction and reached a 32× downsampling (a stride of 32 relative to the original input), the spatial information has been highly condensed into abstract semantics. The head maps these deep features into the downstream task space. For pure image classification the head is usually a spatial global average pooling (GAP) followed by a simple fully connected linear classification layer; for object detection or segmentation the outputs of the last few stages are fed directly as an interface into a multi-scale feature pyramid (FPN, see [multi-scale feature fusion in CNNs](./multi-scale-feature-fusion)).
+
+### End-to-End Tensor Shape Trace Table
+
+To show directly how the feature map flows and evolves through the network, take a standard image classification model (input size $224 \times 224 \times 3$) and trace the tensor geometry, stride, typical channel count, and block allocation of each node in a ConvNeXt-T style architecture:
+
+<div className="wide-table">
+
+| Network stage / structural module | Stride relative to input | Output spatial resolution | Width (channels) | Typical block repetition (depth) | Core operator / spatial transform logic |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Input Image** | 1 | $224 \times 224$ | 3 | — | Raw RGB image input |
+| **Stem** | 4 | $56 \times 56$ | 96 | 1 | $4\times4$ convolution, stride=4, followed by LayerNorm |
+| **Stage 1** | 4 | $56 \times 56$ | 96 | 3 | Stack 3 ConvNeXt blocks (all strides are 1) |
+| **Downsample 1** | 8 | $28 \times 28$ | 192 | 1 | $2\times2$ convolution, stride=2, channels mapped from 96 to 192 |
+| **Stage 2** | 8 | $28 \times 28$ | 192 | 3 | Stack 3 ConvNeXt blocks (all strides are 1) |
+| **Downsample 2** | 16 | $14 \times 14$ | 384 | 1 | $2\times2$ convolution, stride=2, channels mapped from 192 to 384 |
+| **Stage 3** | 16 | $14 \times 14$ | 384 | 9 | Stack 9 ConvNeXt blocks (the main compute region of the whole network) |
+| **Downsample 3** | 32 | $7 \times 7$ | 768 | 1 | $2\times2$ convolution, stride=2, channels mapped from 384 to 768 |
+| **Stage 4** | 32 | $7 \times 7$ | 768 | 3 | Stack 3 ConvNeXt blocks (all strides are 1) |
+| **Classification Head** | 32 | $1 \times 1$ | 1000 | 1 | Global Average Pooling $\to$ Linear(768, 1000) |
+
+</div>
+
+Two clear regularities emerge from the table:
+
+- **The spatial scale decays stepwise in a geometric progression from bottom to top**: $224 \to 56 \to 28 \to 14 \to 7$;
+- **The channel width expands in stepwise multiples**: $96 \to 192 \to 384 \to 768$.
+
+This design of "halving the space step by step, doubling the channels step by step" is certainly not an accidental aesthetic preference — it is a carefully computed balance of compute allocation.
+
+---
+
+## Three Degrees of Freedom in Model Scaling: Width, Depth, and Resolution
+
+Once the basic stem and stage topology of a baseline network is fixed, real engineering deployment often encounters compute constraints at different levels: on edge embedded chips the model must stay within 1 GFLOPs, while on large GPU server clusters the model should be scaled up to push for higher prediction accuracy.
+
+When changing the scale of a network, engineers have three independent and core scaling dimensions at their disposal: **width**, **depth**, and **input resolution**.
+
+### What Each of the Three Dimensions Changes About the Representation Space
+
+The first step in understanding model scaling is to clarify the essential division of labor among these three dimensions in terms of representational capability:
+
+- **Width (Width, $w$) — channel diversity and instantaneous representational capacity**:
+  Width determines how many different kinds of feature patterns the network can extract in parallel at the same spatial position. A wider network (a wider channel dimension) captures richer, more fine-grained combinations of feature attributes (for example, when recognizing a face it can not only distinguish skin tone and the general contour, but also build independent feature response channels for dozens of subtle local expression and texture patterns). But if the network is too wide and not deep enough, features lack multi-level composite abstraction and easily degenerate into shallow feature memorization, which yields insufficient generalization during training;
+- **Depth (Depth, $d$) — nonlinearity hierarchy and receptive field abstraction span**:
+  Depth determines how many stages of continuous nonlinear transformation the features undergo before the final decision. A deeper network can establish more complex semantic dependency logic, letting high-level neurons naturally cover an extremely wide effective receptive field (see [depth and expressive power](./training-normalization-residuals)). Blindly increasing depth, however, faces two difficulties: first, the optimization difficulty of backpropagation increases (even with residual connections, extremely deep networks still suffer from decaying signal correlation); second, the pipeline latency at the hardware level increases;
+- **Input resolution (Resolution, $r$) — spatial grid discretization precision and small-object visibility**:
+  Input resolution directly determines the size of the discrete spatial grid that every stage of the network processes. A higher resolution means small objects in the original image get more initial sampling pixels, so after several layers of downsampling the edges and spatial geometric cues of tiny objects can still survive at deeper stages (crucial for fine-grained classification, dense detection, and small-object recognition). But raising the resolution is extremely expensive: the activation volume of nearly every convolution layer in the network inflates with the square of the resolution, and memory consumption and memory access bandwidth rise quadratically.
+
+### Non-Uniform Distribution of Depth: Which Stage Should Receive the New Blocks
+
+When deciding to improve performance by deepening the network (increasing depth $d$), many beginners intuitively assume the same number of blocks should be added uniformly to every stage.
+
+But **in modern high-performance networks, depth is never distributed uniformly.**
+
+Observe the block repetition ratios across the four stages of the classic ResNet family and the modern ConvNeXt family:
+
+- **ResNet-50**: block allocation $(3, 4, 6, 3)$, 16 blocks in total;
+- **ResNet-101**: block allocation $(3, 4, 23, 3)$, 33 blocks in total;
+- **ConvNeXt-T**: block allocation $(3, 3, 9, 3)$, 18 blocks in total;
+- **ConvNeXt-B**: block allocation $(3, 3, 27, 3)$, 36 blocks in total.
+
+Comparing ResNet-50 with ResNet-101, or ConvNeXt-T with ConvNeXt-B, reveals a striking commonality: **when a network scales up from small to large, the number of blocks in Stage 1, Stage 2, and Stage 4 barely changes — the vast majority of the added convolution blocks are pushed into Stage 3 (the stride-16 stage)!**
+
+Why does depth scaling lean so strongly toward Stage 3? This involves a deep trade-off between compute and semantic representation:
+
+1. **Early stages (Stage 1 and Stage 2) have an excessively large spatial size**:
+   In Stage 1 and Stage 2 the feature map spatial resolution reaches $56 \times 56$ and $28 \times 28$. Adding convolution blocks in these early stages means every extra forward computation runs repeatedly over a huge spatial grid, making the unit compute cost of depth extremely high; more importantly, since shallow features mainly capture low-order geometric edges, simply stacking too many nonlinear transformations in shallow layers yields extremely weak semantic gains;
+2. **The final stage (Stage 4) has overly wide channels and an over-degraded spatial size**:
+   In Stage 4 the spatial resolution has already been compressed to the extreme $7 \times 7$, while the channel count has expanded to 768 or even 2048. Convolving over such a huge channel dimension makes both the parameter count and the per-step operation matrix extremely large, and features on an extremely small spatial grid are highly localized and condensed, so the marginal utility of further deepening is very limited;
+3. **Stage 3 is the "golden balance zone" of compute and semantic abstraction**:
+   In Stage 3 with stride 16 (resolution $14 \times 14$), the spatial grid is neither as huge as $56 \times 56$ nor as extremely inflated as the channel count at $7 \times 7$. More importantly, the stride-16 spatial scale corresponds exactly to the key semantic level in visual perception, where "component-level structures turn into holistic verification". Stacking many feature extraction blocks there buys the richest multi-layer feature abstraction in the whole network at an extremely robust compute cost.
+
+---
+
+## How the Compute Budget Evolves Along the Scaling Dimensions
+
+In engineering deployment, the compute budget is usually taken as a hard metric expressed in floating-point operations (FLOPs or MACs). To scale a model scientifically, the mathematical dependence of the theoretical network compute on depth, width, and resolution must be derived strictly, and the structural boundaries that different convolution operators impose during scaling must be seen clearly.
+
+### The Theoretical Scaling Law When Dense Convolution Dominates
+
+First, a macro estimation model is established under the assumption that classic dense convolution dominates (e.g. standard $3 \times 3$ convolution, traditional ResNet Bottleneck).
+
+Assume the baseline configuration of the whole network is:
+
+- base input resolution $H \times W$ (expressed with a feature scaling factor $r$, where the number of spatial points is proportional to $r^2$);
+- base channel width $C$ per stage (expressed with a channel scaling factor $w$, where the actual channel count scales to $w \cdot C$);
+- base total depth $L$ of the whole network (expressed with a depth scaling factor $d$, where the actual number of repeated layers scales to $d \cdot L$).
+
+The multiply-accumulate formula for a single standard convolution layer has already been derived in [the convolution computation article](./convolution-in-cnns):
+
+$$
+\text{MACs}_{\text{dense}} = H_{\text{out}} \cdot W_{\text{out}} \cdot K^2 \cdot C_{\text{in}} \cdot C_{\text{out}}
+$$
+
+When the three scaling factors $(d, w, r)$ are applied to the network:
+
+1. **Input resolution scaling $r$**: the height and width of the feature maps of every stage in the network scale proportionally to $r \cdot H$ and $r \cdot W$, so the number of spatial points each convolution layer must process grows at a rate of **$r^2$**;
+2. **Channel width scaling $w$**: the input channels $C_{\text{in}}$ and output channels $C_{\text{out}}$ of a dense convolution both scale proportionally to $w \cdot C_{\text{in}}$ and $w \cdot C_{\text{out}}$. The two factors multiply, so the per-point compute of a single convolution layer grows at a rate of **$w^2$**;
+3. **Network depth scaling $d$**: the number of convolution layers the whole network must execute grows at a **linear rate in $d$**.
+
+Multiplying the three dimensions together yields the core proportionality relation that governs the compute budget of a classic dense convolution network as the scaling factors vary:
+
+$$
+\text{FLOPs} \propto d \cdot w^2 \cdot r^2
+$$
+
+This is a critically important mathematical baseline relation: **the sensitivity of compute to depth is linear ($d^1$), while its sensitivity to channel width and spatial resolution is quadratic ($w^2$ and $r^2$).**
+
+This means that doubling the channel width ($w = 2$) inflates the compute to 4 times the original, whereas doubling the depth ($d = 2$) raises the compute to only 2 times the original.
+
+### Operator Topology Reshapes the Scaling Boundary: Depthwise and Pointwise
+
+The scaling relation $d \cdot w^2 \cdot r^2$ is widely cited in the deep learning literature, but its boundary conditions must be made explicit: **it holds strictly only when standard full-channel dense convolution dominates absolutely**.
+
+In modern lightweight networks and modern large-kernel architectures (such as the inverted residual blocks in MobileNetV2 and EfficientNet, or the ConvNeXt block), convolution is thoroughly decomposed into a serial combination of a **depthwise convolution (DW)** and a **pointwise convolution (PW)** (see [efficient convolution blocks in CNNs](./efficient-convolution-blocks)).
+
+Re-examining how the compute of a depthwise separable convolution structure changes under width scaling $w$:
+
+1. **Depthwise spatial filtering stage**:
+   Its channel count expands from $C$ to $w \cdot C$, but its convolution kernel is bound "one-to-one" along the channel dimension and performs no cross-channel interaction. Its multiply-accumulate formula is:
+   $$
+   \text{MACs}_{\text{DW}} = (r H) \cdot (r W) \cdot K^2 \cdot (w C) \propto r^2 \cdot w^1
+   $$
+   In the depthwise operator, **the compute depends on the width $w$ only linearly ($w^1$), not quadratically!**
+2. **Pointwise cross-channel fusion stage**:
+   A $1 \times 1$ convolution performs the full-channel mixing, with both input and output channels on the order of $w \cdot C$:
+   $$
+   \text{MACs}_{\text{PW}} = (r H) \cdot (r W) \cdot 1^2 \cdot (w C_{\text{in}}) \cdot (w C_{\text{out}}) \propto r^2 \cdot w^2
+   $$
+   Here the compute retains its quadratic dependence on the width ($w^2$).
+
+Combining the two parts, the compute of a single block in a depthwise separable network actually takes the form:
+
+$$
+\text{MACs}_{\text{block}} = r^2 \cdot \left( A \cdot w + B \cdot w^2 \right)
+$$
+
+where the coefficient $A = H W K^2 C$ and the coefficient $B = H W C_{\text{in}} C_{\text{out}}$.
+
+This subtle but crucial algebraic difference reveals the essence of engineering design:
+
+- When a network adopts a large-kernel depthwise convolution (such as the $7\times7$ DW convolution in ConvNeXt), the overhead of the spatial filtering part is highly tolerant of width expansion (it grows only linearly with $w$);
+- The cross-channel $1 \times 1$ projection layer is the true source of the $w^2$ quadratic cost;
+- Therefore, the compute scaling of any CNN must not be mechanically reduced to the same empirical $d \cdot w^2 \cdot r^2$ formula; when evaluating a concrete architecture, the weight share of each internal operator must be examined.
+
+---
+
+## EfficientNet Compound Scaling and the Reality of Hardware Efficiency
+
+After the physical attributes and compute growth rates of width, depth, and resolution are made explicit, the next core engineering challenge is: **given an additional compute budget, should a single dimension be stretched, or should all three advance together?**
+
+### The Accuracy Saturation Bottleneck of Single-Dimension Scaling
+
+Before Tan & Le introduced EfficientNet (2019), common industry practice tended to favor extreme scaling along a single dimension:
+
+- Either simply making the network deeper (e.g. stacking ResNet from 50 layers all the way to 152 or even 200 layers);
+- Or simply widening the channels (e.g. WideResNet blindly increasing the channel multiplier);
+- Or simply enlarging the input image and feeding it into the original model.
+
+Systematic ablation experiments, however, show that **any isolated scaling of a single dimension rapidly encounters a sharp decay of marginal accuracy gains (accuracy saturation)**:
+
+1. **Increasing depth alone**: although the receptive field grows, the high-spatial-resolution cues extracted in shallow layers do not receive a matching channel width to express themselves in finer detail before being passed to deeper layers, so once depth exceeds a certain threshold the classification accuracy gain approaches zero;
+2. **Increasing width alone**: the shallow channels become extremely wide and can capture extremely fine-grained patterns, but since depth does not increase correspondingly, the network cannot complete higher-level composite reasoning along the semantic ladder;
+3. **Increasing resolution alone**: the image gets larger, but the receptive field coverage appears relatively narrow because the network depth is limited; the network can see local fur clearly, yet struggles to see the global body topology of the whole animal.
+
+This leads to the core intuition: **a higher input resolution requires a deeper network to expand a sufficient receptive field, and at the same time requires wider channels to accommodate the fine texture features excited by more pixels. The three dimensions must be scaled proportionally, jointly and in coordination.**
+
+### The Compound Scaling Principle and Its Grid-Search Constraint
+
+Based on this understanding, Tan et al. proposed the well-known **compound scaling method**.
+
+The design idea is to constrain the joint expansion of the three degrees of freedom under a single unified global compute growth target.
+
+Suppose the goal is to expand the overall compute of the model (FLOPs) to $2^\phi$ times the baseline (where $\phi$ is a user-defined compound scaling coefficient; e.g. $\phi = 1$ means doubling the compute, $\phi = 2$ means 4 times the compute).
+
+Following the dense-convolution-dominant scaling law derived above, $\text{FLOPs} \propto d \cdot w^2 \cdot r^2$, EfficientNet defines the single-step scaling ratio of the three dimensions as three exponential coefficients $\alpha, \beta, \gamma$:
+
+$$
+\text{Depth: } d = \alpha^\phi
+$$
+
+$$
+\text{Width: } w = \beta^\phi
+$$
+
+$$
+\text{Resolution: } r = \gamma^\phi
+$$
+
+For the global compute to double exactly when $\phi$ increases by 1, these three coefficients must satisfy the following strict algebraic constraint:
+
+$$
+\alpha \cdot \beta^2 \cdot \gamma^2 \approx 2
+$$
+
+$$
+\text{with constraints } \alpha \ge 1, \beta \ge 1, \gamma \ge 1
+$$
+
+In concrete engineering implementations, determining this set of coefficients involves two standard steps:
+
+1. **Step one (small-baseline grid search)**:
+   Fix the compute budget exponent $\phi = 1$ (i.e. constrain the whole-network compute to 2 times the baseline), and run a fine-grained small-scale grid search on the small baseline network (EfficientNet-B0) to find a set of locally optimal coefficients $(\alpha, \beta, \gamma)$ that maximizes the Top-1 accuracy on the validation set. Under the experimental configuration of the original paper, the optimal ratios found are approximately:
+   $$
+   \alpha = 1.2, \quad \beta = 1.1, \quad \gamma = 1.15
+   $$
+   Verifying the constraint equation: $1.2 \times 1.1^2 \times 1.15^2 \approx 1.2 \times 1.21 \times 1.3225 \approx 1.92 \approx 2$;
+2. **Step two (exponential linear extrapolation)**:
+   Once this set of base ratio coefficients $(\alpha, \beta, \gamma)$ is fixed, no expensive hyperparameter search is repeated for the large models; instead the entire EfficientNet B1 to B7 model family is generated by extrapolating linearly through the successive values $\phi = 1, 2, 3, \dots$.
+
+It must be emphasized that **this particular set of EfficientNet coefficients ($\alpha=1.2, \beta=1.1, \gamma=1.15$) was found empirically under an MBConv structure in the MobileNetV2 style, the ImageNet dataset, and specific training hyperparameters; it is not a universal golden constant that every CNN architecture in the universe must mechanically adopt**. Different types of convolution blocks (for example classic ResNet blocks or large-kernel ConvNeXt blocks) have different FLOPs structures at the operator level, so their optimal scaling allocation ratios shift accordingly.
+
+### The Gap Between FLOPs, Parameter Count, and Real Throughput Latency
+
+In discussions of model scaling, many beginners — and even research reports — fall into a serious misconception: equating the theoretical compute (FLOPs / MACs) directly with the actual running speed of the network (inference latency or throughput).
+
+**FLOPs are the theoretical multiply-accumulate count at the algorithmic level, while inference speed is the physically measured result on the underlying hardware (GPU, NPU, CPU) under a specific memory bandwidth and architecture execution pipeline.** A huge chasm separates the two.
+
+Subsequent architecture scaling research (for example RegNet by Dollar et al., and EfficientNetV2 by Tan et al.) has reflected deeply on this phenomenon of "blindly optimizing FLOPs while the real-world speed stays slow". The differences in real hardware behavior across different scaling approaches mainly stem from three physical dimensions:
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph Gap ["Three dimensions of disconnect between theoretical FLOPs and real hardware latency"]
+        direction LR
+        flops["Theoretical compute (FLOPs / MACs)"] --> p1["1. Memory access cost (MAC)<br/>Memory movement vs compute ratio (Arithmetic Intensity)<br/>Fragmented feature maps saturate the bandwidth"]
+        flops --> p2["2. Hardware parallelism saturation<br/>Very deep/narrow networks cannot fill the GPU compute units<br/>Wide and shallow networks often reach higher hardware utilization"]
+        flops --> p3["3. Operator scheduling overhead and memory bottlenecks<br/>Many small-stride Depthwise ops cannot be fused<br/>Intermediate tensor read/write latency far exceeds the multiply-accumulate itself"]
+        p1 --> real["Hardware-measured latency and throughput (Latency / Throughput)"]
+        p2 --> real
+        p3 --> real
+    end
+```
+
+1. **Memory access cost (MAC) and arithmetic intensity**:
+   Modern parallel accelerators such as GPUs have extremely powerful peak floating-point compute, but the data transfer bandwidth between the chip and its on-board DRAM is extremely expensive. If a network, in pursuit of squeezing FLOPs down, adopts many tiny operators with very few channels or too many side branches, then very few multiply-accumulate operations are amortized per byte of memory read and written (low arithmetic intensity). The hardware spends most of its execution time painfully waiting on memory data movement, leaving the compute units severely starved;
+2. **Activation cache inflation caused by a surge in resolution**:
+   In compound scaling, if the input resolution $r$ is over-enlarged, the theoretical FLOPs grow only as $r^2$, but the memory footprint and transfer volume of all intermediate feature maps (activations) during the forward pass grow just as dramatically, also as $r^2$. This not only rapidly exhausts GPU memory, forcing the per-GPU batch size to be set extremely small, but also causes frequent paging of memory in and out, so that the actual training and inference throughput of large-resolution models drops off a cliff;
+3. **Operator launch and synchronization bottlenecks brought by extremely deep networks**:
+   An ultra-deep network scaled purely by increasing depth $d$ must consecutively trigger hundreds to thousands of low-level CUDA kernel launches and synchronizations when running on a GPU. Even if the execution overhead of each kernel itself is tiny, the fixed latency of driver scheduling and serial operator dispatch occupies a surprising share of the total time. By contrast, a network with a moderate number of layers but wide channels can fill all GPU compute cores (Tensor Cores) instantly with a single matrix multiplication; despite its higher theoretical FLOPs, its actual throughput (images processed per second) often leads that of an equally-FLOP'd ultra-deep network by a wide margin.
+
+For this reason, modern networks, in design and scaling (ConvNeXt, RegNet), have gradually shifted away from the "paper exercise" of chasing extremely low FLOPs toward full-stack engineering optimization that balances arithmetic intensity, operator fusion friendliness, and hardware parallelism.
+
+---
+
+## Summary: The Engineering Loop from Micro Convolution Blocks to a Macro Backbone
+
+Connecting the derivations of this article with the previous foundational articles, a complete panorama of modern CNN architecture design can be established:
+
+1. **Macro organization has a principled basis**:
+   A backbone does not need a fanciful wiring topology. The standard three-part structure (a rapidly reducing stem $\to$ 4 stages that stay homogeneous internally and halve the stride across stages $\to$ a task-specific head) realizes a natural stepwise accumulation from the raw color matrix to high-dimensional semantic features with extremely high generality and stability;
+2. **Depth allocation respects the laws of compute**:
+   Depth should not be spread evenly across the stages. Assigning the vast majority of the new blocks to Stage 3 with stride 16 buys the richest high-order semantic abstraction at the smallest cost in low-order grid computation;
+3. **Scaling must advance in coordination**:
+   Width, depth, and resolution change different properties of the representation space, and a single-dimension advance rapidly falls into accuracy saturation. Under a given theoretical compute constraint, compound scaling guarantees the simultaneous matching of receptive field, capacity diversity, and spatial detail through a balanced multi-dimensional expansion;
+4. **Beware the illusory halo of theoretical metrics**:
+   FLOPs are paper calculations; throughput latency is physical measurement. When selecting a network architecture and scaling its parameters, the memory bandwidth bottleneck and hardware parallel utilization must be kept in mind at all times, closing the real loop between algorithmic representational ability and engineering deployment performance.
+
+---
+
+## Appendix: A Runnable Modern Staged Backbone Implementation
+
+To let readers understand the stem, the loop organization of the 4 stages, the cross-stage downsampling, and the programmatic configuration of width and depth directly, the following PyTorch-based modern backbone reference implementation is given (the structure borrows the layered paradigm of modern ConvNeXt, drops unnecessary ornamentation, and exposes the bare-bones tensor scheduling logic):
+
+```python
+import torch
+import torch.nn as nn
+
+
+class ModernConvBlock(nn.Module):
+    """
+    A single basic convolution block (illustrated with a ConvNeXt-style inverted bottleneck block):
+    7x7 Depthwise Conv -> LayerNorm (channels_first) -> 1x1 PW (expand 4x) -> GELU -> 1x1 PW (shrink back) + Residual
+    """
+    def __init__(self, dim: int):
+        super().__init__()
+        # 1. Large-kernel Depthwise spatial filtering
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        self.norm = nn.GroupNorm(num_groups=1, num_channels=dim)  # equivalent to LayerNorm on (C, H, W)
+        # 2. Pointwise channel expansion and projection (inverted bottleneck design)
+        self.pwconv1 = nn.Conv2d(dim, 4 * dim, kernel_size=1)
+        self.act = nn.GELU()
+        self.pwconv2 = nn.Conv2d(4 * dim, dim, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        shortcut = x
+        x = self.dwconv(x)
+        x = self.norm(x)
+        x = self.pwconv1(x)
+        x = self.act(x)
+        x = self.pwconv2(x)
+        return shortcut + x
+
+
+class ScalableCNNBackbone(nn.Module):
+    """
+    A scalable modern CNN backbone:
+    - Stem: 4x4, stride=4 patchify downsampling
+    - 4 consecutive stages, with a constant channel count inside each stage and a configurable block count
+    - Cross-stride convolution downsampling with 2x2, stride=2 between stages
+    - Head: Global Average Pooling + Linear classifier
+    """
+    def __init__(
+        self,
+        in_chans: int = 3,
+        num_classes: int = 1000,
+        stage_depths: list[int] = [3, 3, 9, 3],       # classic non-uniform depth allocation
+        stage_dims: list[int] = [96, 192, 384, 768],   # stepwise channel doubling
+    ):
+        super().__init__()
+        assert len(stage_depths) == 4 and len(stage_dims) == 4
+
+        # 1. Stem: 4x downsampling at the input side (H, W) -> (H/4, W/4)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_chans, stage_dims[0], kernel_size=4, stride=4),
+            nn.GroupNorm(num_groups=1, num_channels=stage_dims[0]),
+        )
+
+        # 2. Build the 4 stages and the 3 cross-stage downsampling layers
+        self.stages = nn.ModuleList()
+        self.downsamples = nn.ModuleList()
+
+        for i in range(4):
+            # Repeatedly stack depthwise separable blocks inside the current stage
+            blocks = [ModernConvBlock(dim=stage_dims[i]) for _ in range(stage_depths[i])]
+            self.stages.append(nn.Sequential(*blocks))
+
+            # Downsampling transition layer between adjacent stages (no downsampling after Stage 4)
+            if i < 3:
+                downsample = nn.Sequential(
+                    nn.GroupNorm(num_groups=1, num_channels=stage_dims[i]),
+                    nn.Conv2d(stage_dims[i], stage_dims[i + 1], kernel_size=2, stride=2),
+                )
+                self.downsamples.append(downsample)
+
+        # 3. Head: spatial global pooling and linear classification projection
+        self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(stage_dims[-1], num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Step 1: The Stem processes the input
+        x = self.stem(x)
+
+        # Step 2: Traverse the 4 stages and perform the downsampling
+        for i in range(4):
+            x = self.stages[i](x)
+            if i < 3:
+                x = self.downsamples[i](x)
+
+        # Step 3: The classification head outputs the class scores
+        out = self.head(x)
+        return out
+
+
+if __name__ == "__main__":
+    # Simulate a common 224x224 RGB image
+    dummy_input = torch.randn(2, 3, 224, 224)
+
+    # Instantiate the network
+    model = ScalableCNNBackbone(
+        in_chans=3,
+        num_classes=1000,
+        stage_depths=[3, 3, 9, 3],
+        stage_dims=[96, 192, 384, 768],
+    )
+
+    # Forward inference and verify the tensor shapes
+    model.eval()
+    with torch.no_grad():
+        output = model(dummy_input)
+
+    print(f"Input tensor shape: {dummy_input.shape}")
+    print(f"Output class tensor shape: {output.shape}")
+    assert output.shape == (2, 1000), "The output shape does not match the expectation!"
+```

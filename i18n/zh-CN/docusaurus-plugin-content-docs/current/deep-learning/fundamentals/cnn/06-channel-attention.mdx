@@ -1,0 +1,330 @@
+---
+sidebar_position: 7
+title: "CNN 中的通道注意力"
+description: "从全局平均池化到 Squeeze-and-Excitation 模块：动态通道门控、参数与计算代价核算，以及它在高效骨干网络中的嵌入位置。"
+---
+
+# CNN 中的通道注意力
+
+:::info[导读]
+本文承接分类头中的全局平均池化（GAP）与高效卷积块中的通道表示，讨论一个聚焦于通道维度表征调控的核心技术：在局部感受野的卷积之外，我们为什么还需要全局特征摘要？网络又是怎样在极低参数与算力增量下，生成依赖于当前输入的自适应通道门控系数？
+
+全文沿技术解析与逻辑推导展开：第一部分明确引入全局上下文摘要的动机，剖析经典局部卷积在捕获跨通道全局依赖时的结构性盲区；第二部分详解 Squeeze-and-Excitation（SE）模块的两个核心步骤——压缩（Squeeze）的空间均值统计与激励（Excitation）的双层瓶颈变换，推导其自适应缩放机制；第三部分深入对比静态卷积权重与这种输入相关动态门控的本质差异，破除将门控值简单拟人化为“通道客观重要性”的认知误区；第四部分严格核算 SE 模块引入的参数量、计算量（FLOPs）与内存访问（MAC）代价，并辨析它在残差块及 MBConv 中的标准嵌入方式；文末附录给出清晰规范的可运行 PyTorch 实现。
+:::
+
+## 局部卷积的盲区与全局摘要的动机
+
+在卷积神经网络中，标准卷积与深度可分离卷积的核心设计基石都是**局部感受野**。通过在局部空间网格上执行滑动加权求和，网络能够高效捕捉图像局部几何与纹理特征（详见 [卷积层机制](./convolution-in-cnns)）。
+
+然而，这种纯粹依赖局部的计算拓扑，在通道特征交互上带来了一个天然的盲区。
+
+### 局部感受野对全图语义的感知迟滞
+
+考虑一个深层卷积层，其输出特征图为 $X \in \mathbb{R}^{C \times H \times W}$。输出特征图上任意一个空间坐标 $(h, w)$ 处的特征向量，其本质上只汇聚了输入图像在对应局部感受野区域内的响应。
+
+虽然随着网络层数的层层堆叠，理论感受野在代数计算上逐步扩大，但在实际特征传播中：
+
+- **有效感受野（Effective Receptive Field）** 呈现出向中心收缩的高斯衰减分布，外围很大范围的上下文信息对当前神经元的实际影响微乎其微；
+- **通道间的特征组合完全发生在像素局部**：卷积核在混合不同通道时，依据的仅仅是当前感受野内部的局部模式匹配。
+
+这意味着：**任何一个局部卷积核在决定“当前这个位置是否要强化或抑制某个通道”时，根本看不清当前整张图像的全局语境**。
+
+举一个直观的例子：假设某个通道专门对“水面波纹”产生强烈激活。如果整张图像的全局语义是一艘在大海中航行的轮船，那么“水面波纹”通道在各个局部都应当被合理重视；但如果整张图像的全局语义是一辆在沙漠公路上行驶的卡车，局部偶尔出现的疑似波纹往往只是沙丘反光的噪声，在整图语境下该通道的激活就应当被全面压制。
+
+普通卷积层如果想在局部决策中顾及到远距离的全局语境，就必须依赖许多层卷积后才能缓慢建立长程联系。这种感知迟滞不仅消耗大量深度，而且信息在层层传递中极易失真。
+
+### 全局摘要作为低维控制信号的直觉
+
+既然核心痛点是“局部决策缺乏全局视野”，最直接的解决思路就是：**在常规卷积之外，单独抽出一条轻量级的全局感知通路，提取全图的通道状态摘要，并用它来指导每个通道在整张图上的总体激活水平**。
+
+要提取全图的特征摘要，我们在 [分类头设计](./classification-heads) 中讨论过的**全局平均池化（Global Average Pooling, GAP）** 是最天然的候选工具。
+
+GAP 对每一个通道平面独立求均值，把每个通道原本分布在 $(H, W)$ 空间平面上的复杂响应，压缩为一个标量统计量。将所有 $C$ 个通道的统计量汇集在一起，就构成了一个长度为 $C$ 的实数向量。这个向量完整刻画了网络提取的所有特征模式在当前这幅图像上的“全局平均存在强度”。
+
+拿到这组全局摘要之后，剩下的问题就转变为：**怎样利用这组向量，在极低的计算开销下计算出每个通道应当获得的缩放权重？**
+
+这正是 Hu 等人在 2017 年提出的 **Squeeze-and-Excitation（SE）模块** 所解决的核心任务。
+
+## SE 模块的两步机制：压缩与激励
+
+SE 模块（Hu et al., 2018）的设计极其克制，整个前向过程被严格拆解为两个阶段：**压缩（Squeeze）** 与 **激励（Excitation）**，最后通过逐通道缩放（Scale）作用于原始特征。
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    X["输入特征 X<br/>形状: (C, H, W)"] --> SQ["1. 压缩 (Squeeze)<br/>空间全局平均池化 (GAP)"]
+    SQ --> Z["全局通道摘要 z<br/>形状: (C, 1, 1)"]
+    Z --> FC1["全连接降维 W1 (通道 C/r)<br/>+ ReLU"]
+    FC1 --> FC2["全连接升维 W2 (通道 C)<br/>+ Sigmoid"]
+    FC2 --> S["通道缩放系数 s<br/>取值区间: (0, 1)"]
+    X --> MUL["逐通道乘法 (Scale)<br/>Y_{c} = s_{c} · X_{c}"]
+    S --> MUL
+    MUL --> Y["重标定输出 Y<br/>形状: (C, H, W)"]
+```
+
+### 压缩阶段：空间特征汇聚为通道摘要
+
+设输入特征图为 $X = [\mathbf{x}_1, \mathbf{x}_2, \dots, \mathbf{x}_C] \in \mathbb{R}^{C \times H \times W}$，其中 $\mathbf{x}_c \in \mathbb{R}^{H \times W}$ 代表第 $c$ 个通道的二维特征矩阵。
+
+压缩操作 $\mathbf{F}_{\text{sq}}(\cdot)$ 通过空间全局平均池化，生成一个 $C$ 维的通道统计向量 $\mathbf{z} \in \mathbb{R}^C$。对于第 $c$ 个通道，其统计量 $z_c$ 的代数定义为：
+
+$$z_c = \mathbf{F}_{\text{sq}}(\mathbf{x}_c) = \frac{1}{H \times W} \sum_{i=1}^H \sum_{j=1}^W x_c(i, j)$$
+
+这个简单的算子具有两个至关重要的性质：
+
+1. **彻底消除空间维度依赖**：无论输入图像原本分辨率是多大，输出的 $\mathbf{z}$ 永远是一个纯粹对齐通道维度的固定长度向量；
+2. **纯粹的统计汇聚，无任何参数**：这一步不引入任何可学习的权重张量，其计算开销仅为在空间维度做连续求和与单次除法，计算复杂度仅为 $\mathcal{O}(C \cdot H \cdot W)$。
+
+### 激励阶段：从通道摘要到门控系数
+
+提取出全局统计量 $\mathbf{z}$ 之后，我们不能直接把它当成缩放权重。因为各个通道的原始响应尺度天然不同，且通道之间存在复杂的协同与竞争关系，必须让网络在全局摘要的基础上学习通道之间的非线性相关性。
+
+激励操作 $\mathbf{F}_{\text{ex}}(\cdot, \mathbf{W})$ 旨在把输入摘要 $\mathbf{z}$ 映射为一个各通道的门控缩放向量 $\mathbf{s} \in \mathbb{R}^C$。
+
+为了满足表征能力与计算复杂度的平衡，该映射必须满足两个硬性约束：
+
+- **能够捕捉通道之间的非互斥多重相关性**：不同于 Softmax 那种“一个通道变大强行导致其他通道变小”的单极排他竞争，不同通道在同一时刻可以同时被激活或抑制；
+- **参数量和计算量必须极小**：不能为了计算通道注意力而反客为主，侵占原本卷积层的资源。
+
+为此，SE 模块采用了**双层全连接沙漏瓶颈结构（Two-layer Bottleneck MLP）**：
+
+$$\mathbf{s} = \mathbf{F}_{\text{ex}}(\mathbf{z}, \mathbf{W}) = \sigma(g(\mathbf{z}, \mathbf{W})) = \sigma(\mathbf{W}_2 \, \delta(\mathbf{W}_1 \mathbf{z}))$$
+
+我们拆开看这组公式中的每一个步骤：
+
+1. **降维线性投影 $\mathbf{W}_1$**：权重矩阵 $\mathbf{W}_1 \in \mathbb{R}^{\frac{C}{r} \times C}$。它将 $C$ 维向量压缩到一个极窄的中间隐藏层，降维比率为 $r$（reduction ratio，原论文中通常取 $r=16$）。这一步极大地砍掉了参数量；
+2. **非线性激活 $\delta(\cdot)$**：通常采用 ReLU 激活函数，引入非线性表征能力；
+3. **升维线性投影 $\mathbf{W}_2$**：权重矩阵 $\mathbf{W}_2 \in \mathbb{R}^{C \times \frac{C}{r}}$。它将中间瓶颈向量重新投影放大回原本的 $C$ 维；
+4. **门控非线性激活 $\sigma(\cdot)$**：采用 Sigmoid 函数 $\sigma(x) = \frac{1}{1 + e^{-x}}$。它把所有分量的数值平滑映射到实数开区间 $(0, 1)$ 内，作为通道的相对缩放因子。
+
+### 重标定操作：逐通道特征缩放
+
+拿到门控向量 $\mathbf{s} = [s_1, s_2, \dots, s_C]^T$ 后，模块执行**特征重标定（Feature Recalibration）**：将计算出的标量因子 $s_c$ 逐通道点乘到原始特征图 $\mathbf{x}_c$ 上：
+
+$$\widetilde{\mathbf{x}}_c = \mathbf{F}_{\text{scale}}(\mathbf{x}_c, s_c) = s_c \cdot \mathbf{x}_c$$
+
+其中 $\widetilde{\mathbf{x}}_c \in \mathbb{R}^{H \times W}$ 是重标定后的第 $c$ 个特征平面。
+
+整个重标定输出 $\widetilde{X} = [\widetilde{\mathbf{x}}_1, \widetilde{\mathbf{x}}_2, \dots, \widetilde{\mathbf{x}}_C]$ 保持与输入 $X$ 绝对相同的形状 $(C, H, W)$，可以直接无缝输出给下一层，或者接入后续的残差相加节点。
+
+## 动态门控与固定权重的本质区别
+
+许多刚接触注意力的读者容易提出一个疑问：卷积层本身的卷积核权重在训练完成后就已经具备了通道组合能力，SE 模块无非又是乘了一组系数，它到底多带来了什么新能力？
+
+理解这一点的关键，在于分清**静态参数**与**动态计算**的区别，并破除对门控系数的拟人化误读。
+
+### 输入无关的静态卷积核 vs 输入依赖的动态实例门控
+
+我们对比常规卷积操作与引入 SE 之后的计算逻辑：
+
+- **常规卷积的权重是“输入无关的（Input-Agnostic）”**：
+  在训练收敛后，卷积层的权重矩阵 $\mathbf{W}$ 就被彻底冻结为一个固定的常数张量。无论是送入一张小狗、一张轮船、还是一张全黑噪声图片，网络执行的都是**同一套完全相同的加权求和规则**。卷积核无法针对特定的输入样本动态调整它对某些通道的偏好；
+- **SE 的通道缩放是“输入相关的（Input-Dependent / Dynamic）”**：
+  在 SE 模块中，门控向量 $\mathbf{s}$ 不是保存在内存里的可学习常数，而是**由当前这幅具体的输入图像，经过前向计算实时推导出来的条件变量**：
+  $$\mathbf{s} = \mathbf{s}(X)$$
+  面对样本 A，计算出的门控可能是 $[0.9, 0.1, 0.8, \dots]$；面对样本 B，门控则可能自动切换为 $[0.2, 0.8, 0.3, \dots]$。
+
+从函数拟合的视角来看，标准卷积层实现的是静态的线性滤波与偏置变换，而 SE 模块赋予了网络一种**根据当前全局内容动态重组内部表征通道的条件计算能力（Conditional Computation）**。这相当于让每个通道的实际表征强度多了一个受全图语境自适应调节的“音量旋钮”。
+
+### “通道重要性”的拟人化误区
+
+在很多通俗读物或衍生资料中，作者往往会把 SE 模块生成的门控值 $s_c \in (0, 1)$ 直白地解释为“该通道在当前图像中的**客观语义重要性**——值接近 1 说明该特征非常重要，值接近 0 说明该特征是无用的垃圾”。
+
+这种解读是一种典型的直觉性拟人化，在数学和机制上是不准确的：
+
+1. **门控值不是恒定标签，而是非线性网络内部的动态增益调节**：
+   在深层网络中，下游的非线性激活（如 ReLU）对输入特征的绝对数值大小极其敏感。一个通道被乘以 0.2，并不意味着它携带的语义被废弃，而可能是为了将该特征精确压制在 ReLU 的零阈值附近以诱发特定的稀疏性，或者为了配合后序残差相加分支的尺度匹配；
+2. **极小门控值往往承担着关键的“特征抑制（Feature Invalidation）”职责**：
+   在特征组合中，“确定某件事没有发生并主动将其阻断”与“检测到某件事发生并予以强化”在逻辑推理中具有同等的决定性价值。将特定干扰通道拉向 0 绝不等于该通道“不重要”，这一压制动作本身就是网络做出正确分类的核心决策组成部分；
+3. **不能把门控值直接用作无条件的可解释性度量**：
+   通道门控值是高维高度非线性优化下的联合产物，它并不对齐人类预设的语义独立概念。脱离下游层的权重分布单独观察某一层门控绝对值的大小，缺乏严谨的物理统计意义。
+
+## 代价核算与在高效骨干中的嵌入
+
+作为一个主打轻量化的即插即用（Plug-and-Play）模块，SE 究竟引入了多少开销？它在现代网络中又是怎样与倒残差（MBConv）等高效结构咬合在一起的？
+
+### 参数量与计算量的严格核算
+
+我们以一个输入输出通道数均为 $C$、空间分辨率为 $H \times W$ 的特征图为例，定量推导 SE 模块引入的绝对代价：
+
+#### 参数量核算
+
+整个模块的所有可学习参数全部集中在激励阶段的两个全连接层 $\mathbf{W}_1$ 与 $\mathbf{W}_2$ 中（忽略微小的偏置向量）：
+
+- **第一层降维 $\mathbf{W}_1$**：输入维度 $C$，输出维度 $\frac{C}{r}$。
+  $$\text{Params}_{\mathbf{W}_1} = C \times \frac{C}{r} = \frac{C^2}{r}$$
+- **第二层升维 $\mathbf{W}_2$**：输入维度 $\frac{C}{r}$，输出维度 $C$。
+  $$\text{Params}_{\mathbf{W}_2} = \frac{C}{r} \times C = \frac{C^2}{r}$$
+
+总参数量为两项之和：
+
+$$\text{Params}_{\text{SE}} = \frac{2 C^2}{r}$$
+
+当通道数 $C = 256$，设置标准降维比率 $r = 16$ 时：
+
+$$\text{Params}_{\text{SE}} = \frac{2 \times 256^2}{16} = \frac{2 \times 65536}{16} = 8,192$$
+
+相比一个标准的 $3 \times 3$ 卷积层（参数量为 $3^2 \times 256^2 = 589,824$），SE 模块引入的参数量**仅占常规卷积层的约 1.4%**！在整个网络所有层全面插入 SE 模块后，全网总参数量通常仅仅微增 10% 左右。
+
+#### 理论计算量（FLOPs / MACs）核算
+
+我们逐环节统计前向乘加运算次数：
+
+1. **压缩阶段（GAP）**：对 $C$ 个通道的 $H \times W$ 元素求均值。
+   $$\text{MACs}_{\text{sq}} = C \cdot H \cdot W$$
+2. **激励阶段（MLP）**：纯向量与矩阵乘法，完全脱离空间分辨率 $(H, W)$。
+   $$\text{MACs}_{\text{ex}} = C \times \frac{C}{r} + \frac{C}{r} \times C = \frac{2 C^2}{r}$$
+3. **缩放阶段（Scale）**：标量乘以二维矩阵，共 $C$ 个通道。
+   $$\text{MACs}_{\text{scale}} = C \cdot H \cdot W$$
+
+总乘加次数为：
+
+$$\text{MACs}_{\text{total}} = 2 C H W + \frac{2 C^2}{r}$$
+
+注意看这个公式的结构：包含空间分辨率 $H W$ 的项仅仅是极度简单的向量均值与逐元素乘法（系数只有 2）；而包含通道平方 $C^2$ 的稠密矩阵乘法项，**其前面完全不乘以空间面积 $H \times W$**！
+
+对比标准卷积层的计算量 $\text{MACs}_{\text{conv}} = H W k^2 C^2$：在典型的特征图尺寸（例如 $H=W=28$）下，标准卷积的乘加开销是数千万量级，而 SE 模块的开销通常仅有数万到数十万量级。在绝大部分工程架构中，**SE 引入的理论浮点计算量增加不到全网总量的 1%**。
+
+### 内存访问代价与端侧部署的实测权衡
+
+尽管理论 FLOPs 几乎可以忽略不计，但在工业界实际进行端侧 NPU/GPU 部署时，许多工程团队发现 SE 带来的实测延迟增量往往显著大于 1%。
+
+这一现象在上一篇讨论 [高效卷积块](./efficient-convolution-blocks) 时我们已经接触过，其根源依然是**内存访问代价（Memory Access Cost）与硬件流水线开销**：
+
+1. **逐元素广播乘法的低算术强度**：最后的缩放步骤（Scale）需要将特征图全量读取到片上、与门控值广播相乘、再完整写回外部 DRAM。该算子的计算量极小但显存读写量极大，极其容易撞上显存带宽瓶颈；
+2. **多个碎小算子的 Kernel 调用**：GAP、降维全连接、ReLU、升维全连接、Sigmoid、Broadcast Mul……短短几步引入了 6 个以上的细微算子调用，在没有进行算子融合（Operator Fusion）的推理引擎上，Kernel Launch 的调度开销会完全掩盖其微小的理论 FLOPs 优势。
+
+### SE 在典型卷积拓扑中的嵌入位置
+
+在现代经典架构中，SE 模块究竟放置在何处？主要有两种代表性拓扑：
+
+#### 在标准 ResNet 残差块中的嵌入
+
+在带有残差连接的网络中（如 ResNet-50 的 Bottleneck），SE 模块**必须嵌入在残差变换分支 $F(x)$ 的最末尾、且位于逐元素相加（Addition）之前**：
+
+$$y = x + \mathbf{F}_{\text{SE}}(F(x))$$
+
+这样设计能够确保主干恒等直通路径（Identity Shortcut）依然保持纯净无阻，SE 仅对残差分支新提取出来的增量特征进行全局自适应重标定。
+
+#### 在轻量化 MBConv 中的嵌入（EfficientNet 的核心骨架）
+
+在我们在上一篇详述的倒残差模块（Inverted Bottleneck）中，SE 模块被 Google 采纳为 EfficientNet（Tan & Le, 2019）MBConv 的标准组件。
+
+其内部嵌入次序具有极其精细的考量：
+
+1. $1 \times 1$ 扩展层将通道放大至 $tC$；
+2. $3 \times 3$ Depthwise 卷积在宽通道上完成空间滤波，生成高维空间特征；
+3. **SE 模块紧跟在 Depthwise 之后插入**：在宽通道的高维空间特征上执行 Squeeze 和 Excitation，完成自适应通道标定；
+4. 最后再由 $1 \times 1$ 线性投影层将通道紧凑压缩回低维，并接入残差加法。
+
+这种嵌入拓扑使得轻量网络在高维空间滤波的同时，兼具了全局通道语境感知能力，构成了 EfficientNet 统治移动端与云端精度的关键支柱。
+
+## 总结
+
+SE 模块通过极其克制的几何与计算设计，补齐了卷积神经网络局部感受野的先验缺陷：
+
+1. **问题根源**：经典卷积对特征的建模受制于局部感受野，通道融合缺乏对整张图像宏观全局语境的即时感知；
+2. **两步机制**：通过空间无参数的全局平均池化（Squeeze）建立低维通道全局摘要，再通过轻量双层瓶颈全连接与 Sigmoid（Excitation）生成通道独立的门控系数，最后执行逐通道重标定；
+3. **本质特征**：生成的缩放系数是依赖于特定输入样本的动态条件变量，而不是静态固定的权重参数；其作用是网络内部的非线性自适应增益调节，不能简单等同于人类预设的“客观重要性”；
+4. **代价与工程落地**：参数量仅增加约 $\frac{2C^2}{r}$，计算量增加不到 1%；在残差网络与 EfficientNet MBConv 中均嵌入在变换分支末尾，以兼顾全局通道感知与恒等梯度流保护。
+
+---
+
+## 附录：SE 模块可运行规范实现与在残差块中的集成
+
+本附录提供严格遵守规范的 SE 模块 PyTorch 实现，并演示其如何安全嵌入到 ResNet Bottleneck 与 MBConv 风格的残差块中。
+
+```python
+import torch
+import torch.nn as nn
+
+class SqueezeAndExcitation(nn.Module):
+    """
+    Squeeze-and-Excitation (SE) 核心实现
+    
+    参数:
+        channel: 特征图输入输出通道数 C
+        reduction: 瓶颈层降维比率 r (默认为 16)
+    """
+    def __init__(self, channel: int, reduction: int = 16):
+        super().__init__()
+        # 1. 压缩阶段: 自适应全局平均池化, 输出形状始终为 (N, C, 1, 1)
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        
+        # 2. 激励阶段: 双层全连接瓶颈结构 (使用 1x1 卷积实现以直接接收 4D 张量)
+        mid_channel = max(1, channel // reduction)
+        self.fc = nn.Sequential(
+            nn.Conv2d(channel, mid_channel, kernel_size=1, bias=True),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channel, channel, kernel_size=1, bias=True),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, _, _ = x.shape
+        # Squeeze
+        z = self.avg_pool(x)
+        # Excitation -> 生成取值在 (0, 1) 之间的通道门控张量 s, 形状 (N, C, 1, 1)
+        s = self.fc(z)
+        # Scale -> 广播相乘, 逐通道缩放原始特征
+        return x * s
+
+class SEBottleneck(nn.Module):
+    """
+    集成了 SE 模块的经典 ResNet Bottleneck 块
+    展示 SE 模块位于残差分支末端、残差加法之前的规范拓扑
+    """
+    def __init__(self, in_planes: int, planes: int, stride: int = 1, reduction: int = 16):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        
+        self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        
+        self.conv3 = nn.Conv2d(planes, planes * 4, kernel_size=1, bias=False)
+        self.bn3 = nn.BatchNorm2d(planes * 4)
+        
+        self.relu = nn.ReLU(inplace=True)
+        
+        # 在残差分支最末端嵌入 SE 模块
+        self.se = SqueezeAndExcitation(planes * 4, reduction=reduction)
+
+        # 捷径投影分支
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_planes != planes * 4:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_planes, planes * 4, kernel_size=1, stride=stride, bias=False),
+                nn.BatchNorm2d(planes * 4)
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = self.shortcut(x)
+
+        # 残差分支前向计算
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.relu(self.bn2(self.conv2(out)))
+        out = self.bn3(self.conv3(out))
+        
+        # 施加通道注意力重标定
+        out = self.se(out)
+
+        # 逐元素残差相加与外部激活
+        out += residual
+        out = self.relu(out)
+        return out
+
+if __name__ == "__main__":
+    # 自检 SE 模块基本输入输出与形状不变性
+    se_block = SqueezeAndExcitation(channel=128, reduction=16)
+    x = torch.randn(2, 128, 28, 28)
+    out_se = se_block(x)
+    assert out_se.shape == x.shape, f"SE 期望形状 {x.shape}, 实际得到 {out_se.shape}"
+
+    # 自检集成了 SE 的残差块
+    bottleneck = SEBottleneck(in_planes=64, planes=64, stride=1, reduction=16)
+    x_res = torch.randn(2, 64, 56, 56)
+    out_res = bottleneck(x_res)
+    assert out_res.shape == (2, 256, 56, 56), f"SEBottleneck 输出形状异常: {out_res.shape}"
+    print("SqueezeAndExcitation 与 SEBottleneck 模块自检通过。")
+```

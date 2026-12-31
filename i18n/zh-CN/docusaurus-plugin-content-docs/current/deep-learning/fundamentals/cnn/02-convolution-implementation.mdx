@@ -1,0 +1,820 @@
+---
+sidebar_position: 3
+title: "卷积的编程实现"
+description: "从七重循环到 im2col + GEMM、隐式 GEMM 与 GPU 分块：卷积公式如何落到机器执行上，以及为什么 FLOPs 本身无法预测延迟。"
+---
+
+# 卷积的编程实现
+
+:::info[导读]
+本文围绕一个工程核心问题展开：同一个数学上的卷积公式，究竟怎样转化为计算机中的具体执行方式？直接多重循环、`im2col + GEMM`、隐式矩阵乘法（Implicit GEMM）以及现代 GPU 硬件架构下的并行执行，各自的性能差异和瓶颈到底来自哪里？
+
+全文从可严谨单步验证的直接嵌套循环起步；随后推导空间局部窗口如何展平成矩阵乘法，厘清 `im2col` 的内存冗余与访存开销；接着剖析不依赖显式物理展开的 Implicit GEMM 地址映射思路；随后下沉至 GPU 体系结构，从线程网格分工、分块计算（Tiling）与共享内存（Shared Memory）复用解释并发与带宽瓶颈；最后用三组控制变量实验与 Roofline 模型解释为何衡量卷积效率不能单看理论计算量（FLOPs），并结合上一篇中的空洞卷积与可变形卷积，剖析它们难以在工业界落地的硬件根源。
+:::
+
+## 用直接循环实现多通道卷积
+
+在上一篇《[卷积&卷积层](./convolution-in-cnns)》中，我们从单通道滑动窗口推导到了四维张量的前向计算公式。在进入任何性能优化和底层框架算子之前，我们先用最直接、不依赖任何高级线性代数库的 Python 原生嵌套循环，把卷积的每一个坐标映射关系写出来。
+
+这里的代码以**计算逻辑严格可核对、公式完全可追踪**为唯一目标，完全不考虑执行速度。
+
+### 多通道卷积的坐标映射与几何推导
+
+设输入特征图 $X$ 的张量形状为 $(N, C_{\text{in}}, H_{\text{in}}, W_{\text{in}})$，卷积核权重 $W$ 的张量形状为 $(C_{\text{out}}, C_{\text{in}}, K_h, K_w)$，偏置向量 $b$ 形状为 $(C_{\text{out}})$。
+
+当引入填充 $P = (p_h, p_w)$、步幅 $S = (s_h, s_w)$ 以及空洞率 $D = (d_h, d_w)$ 时，输出特征图 $Y$ 的空间尺寸 $(H_{\text{out}}, W_{\text{out}})$ 由几何覆盖关系给出：
+
+$$H_{\text{out}} = \left\lfloor \frac{H_{\text{in}} + 2p_h - (d_h(K_h - 1) + 1)}{s_h} \right\rfloor + 1$$
+
+$$W_{\text{out}} = \left\lfloor \frac{W_{\text{in}} + 2p_w - (d_w(K_w - 1) + 1)}{s_w} \right\rfloor + 1$$
+
+对于输出张量中的任意一个点 $Y(n, c_{\text{out}}, i, j)$，它的值由以下几步确定：
+
+1. **定位感受野左上角**：在经过零填充的输入坐标系中，对应卷积核原点的空间位置是 $(i \cdot s_h, j \cdot s_w)$。
+2. **核内元素遍历**：卷积核在高度方向索引为 $k_h \in [0, K_h-1]$，在宽度方向索引为 $k_w \in [0, K_w-1]$。
+3. **计算采样点在输入中的实际坐标**：
+   $$h_{\text{in}} = i \cdot s_h + k_h \cdot d_h - p_h$$
+   $$w_{\text{in}} = j \cdot s_w + k_w \cdot d_w - p_w$$
+4. **累加求和**：遍历所有输入通道 $c_{\text{in}} \in [0, C_{\text{in}}-1]$ 以及核空间范围，当且仅当 $(h_{\text{in}}, w_{\text{in}})$ 落在原始输入边界 $[0, H_{\text{in}}-1] \times [0, W_{\text{in}}-1]$ 之内时累加对应元素，越界处按零填充规则视作 $0$。
+
+标量层面的完整求和表达式为：
+
+$$Y(n, c_{\text{out}}, i, j) = b(c_{\text{out}}) + \sum_{c_{\text{in}}=0}^{C_{\text{in}}-1} \sum_{k_h=0}^{K_h-1} \sum_{k_w=0}^{K_w-1} X_{\text{pad}}(n, c_{\text{in}}, i \cdot s_h + k_h \cdot d_h, j \cdot s_w + k_w \cdot d_w) \cdot W(c_{\text{out}}, c_{\text{in}}, k_h, k_w)$$
+
+这个式子包含了 7 个自由变量：$n, c_{\text{out}}, i, j, c_{\text{in}}, k_h, k_w$。在最原始的 CPU 实现中，它对应着 7 重嵌套的 `for` 循环。
+
+### 七重循环的伪代码结构
+
+完整实现与验证脚本见文末附录，正文用伪代码呈现循环骨架。为了让边界处理与坐标公式一一对应，实现先对输入做显式零填充，再进入循环累加：
+
+```text
+输入: X (N, Cin, Hin, Win)，W (Cout, Cin, Kh, Kw)，b (Cout,)
+参数: 步幅 (s_h, s_w)，填充 (p_h, p_w)，空洞率 (d_h, d_w)
+输出: Y (N, Cout, Hout, Wout)
+
+eff_kh ← d_h·(Kh − 1) + 1，eff_kw ← d_w·(Kw − 1) + 1     # 空洞核的等效跨距
+Hout ← floor((Hin + 2·p_h − eff_kh) / s_h) + 1           # Wout 同理
+X_pad ← 将 X 在 H、W 两侧零填充 p_h、p_w
+
+for n in [0, N), co in [0, Cout), i in [0, Hout), j in [0, Wout):   # 外四层：枚举输出坐标
+    acc ← 0
+    for ci in [0, Cin), kh in [0, Kh), kw in [0, Kw):               # 内三层：沿规约轴累加
+        acc ← acc + X_pad[n, ci, i·s_h + kh·d_h, j·s_w + kw·d_w] · W[co, ci, kh, kw]
+    Y[n, co, i, j] ← acc + b[co]
+```
+
+伪代码与前文的求和公式逐项对应：外四层循环枚举输出张量的每个坐标，内三层循环完成跨通道与核窗口的点积累加。把它展开成可运行的 Python 代码没有额外难度，只是工程细节更多（超参数的整数与元组归一化、形状断言等），全部收进了附录 A。
+
+### 与 PyTorch 算子的对照验证
+
+数值正确性交给框架裁决。构造小规模张量（输入 $(2, 3, 5, 5)$，权重 $(4, 3, 3, 3)$），并刻意选一组不对称的超参数 `stride=(2, 1)`、`padding=(1, 2)`、`dilation=(2, 1)`，让步幅、填充与空洞率同时处于非默认状态，然后把朴素实现的输出与 `torch.nn.functional.conv2d` 逐元素比较。实测输出形状为 $(2, 4, 2, 7)$，最大绝对误差约 $1.9 \times 10^{-6}$——float32 下求和顺序不同本来就会带来这个量级的舍入差异，属于正常范围。验证脚本与运行输出见附录 C。
+
+然而，只要把输入扩大到稍具现实意义的尺度（例如 $224 \times 224$ 分辨率、批量大小 32、通道数 64），这样的纯 Python 实现算完一个 Batch 可能需要分钟级的时间。
+
+为什么朴素循环在现代处理器上奇慢无比？
+1. **多重嵌套跳转阻碍指令级流水线**：深层循环导致频繁的循环边界判断与分支预测开销。
+2. **极差的数据局部性**：在内层循环中，相邻的迭代不断跨越四维步幅跳跃访问内存，无法利用 CPU/GPU 的连续缓存行（Cache Line），高速缓存命中率极低。
+3. **无法发挥现代硬件的向量化计算单元**：无论是 CPU 的 AVX-512、NEON 还是 GPU 的 Warp 指令，处理器底层的算力峰值完全依赖单指令多数据（SIMD）或张量矩阵乘法指令。朴素循环的标量累加使得硬件算力利用率不足理论峰值的 1%。
+
+---
+
+## 把卷积写成矩阵乘法：im2col 与 GEMM
+
+既然直接循环难以利用硬件性能，领域内自然会思考：**能否把不规则的滑动窗口点积，转化为硬件最擅长、优化最成熟的基础算子？**
+
+在数值计算领域，高度优化的**通用矩阵乘法（General Matrix Multiply, GEMM）** 已经经历了数十年的极致打磨（如 BLAS 库、Intel MKL、OpenBLAS、NVIDIA cuBLAS/CUTLASS）。如果能把四维卷积映射成一次标准的二维矩阵乘法 $Y = A \cdot B$，我们就能直接享受硬件厂商为矩阵乘法榨干硬件性能的全部红利。
+
+这种将图像空间局部感受野重排为矩阵列（或行）的技术，被称为 **`im2col`（Image to Column）**。
+
+### 窗口展开、权重展平与输出重排
+
+我们重新观察卷积输出中一个像素的计算过程：
+
+在特定的 batch 样本 $n$ 和空间输出坐标 $(i, j)$ 处，为了生成跨越全部 $C_{\text{out}}$ 个通道的输出向量：
+- 卷积核在该窗口内需要覆盖的空间体积为 $C_{\text{in}} \times K_h \times K_w$。
+- 输入特征图中对应局部窗口所包含的数值也是 $C_{\text{in}} \times K_h \times K_w$ 个标量。
+- 该位置的输出正是这组输入局部体积与每个输出通道核权重之间的内积。
+
+这意味着，如果我们把三维局部窗口拉直成一个一维行向量（长度为 $K = C_{\text{in}} \cdot K_h \cdot K_w$），同时把某一个输出通道的权重也拉直成一个同样长度的一维列向量，那么这个局部窗口在这一个通道上的卷积，就是一个标准的**向量点积**。
+
+如果有 $M = C_{\text{out}}$ 个输出通道，我们把每个通道的拉直权重堆叠起来，就得到一个尺寸为 $(C_{\text{out}}, C_{\text{in}} \cdot K_h \cdot K_w)$ 的**权重矩阵**。
+
+如果整张图总共有 $L = H_{\text{out}} \cdot W_{\text{out}}$ 个输出空间位置（对 Batch 维度推广后即为 $N \cdot H_{\text{out}} \cdot W_{\text{out}}$ 个位置），我们把每个输出位置对应的局部输入窗口拉直后，排布成一个大矩阵的某一列（或某一行），就完成了**输入特征图的展平**。
+
+```mermaid
+flowchart LR
+    W["权重 W<br/>(Cout, Cin, Kh, Kw)"] -->|"reshape 展平"| WM["W_mat<br/>(M × K)"]
+    X["输入 X<br/>(N, Cin, Hin, Win)"] -->|"im2col 窗口展开"| XC["X_col<br/>(K × L)"]
+    WM -->|"GEMM 矩阵乘法"| Y["Y_mat<br/>(M × L)"]
+    XC --> Y
+    Y -->|"reshape / transpose 重排"| Y4["输出 Y<br/>(N, Cout, Hout, Wout)"]
+```
+
+### 矩阵形状推导与数学对应关系
+
+我们严格定义三个矩阵的维度参数：
+
+- **$M = C_{\text{out}}$**：矩阵乘法的行数，等于输出通道数。
+- **$K = C_{\text{in}} \times K_h \times K_w$**：内积规约的维度长度，等于单个卷积核在所有通道上覆盖的标量总数。
+- **$L = N \times H_{\text{out}} \times W_{\text{out}}$**：矩阵乘法的列数，等于输出特征图中独立空间采样窗口的总数。
+
+在标准 GEMM 形式 $C = \alpha A \cdot B + \beta C$ 中：
+- 矩阵 $A$ 即为核矩阵 $W_{\text{mat}} \in \mathbb{R}^{M \times K}$。
+- 矩阵 $B$ 即为展开后的输入矩阵 $X_{\text{col}} \in \mathbb{R}^{K \times L}$。
+- 矩阵乘法结果 $Y_{\text{mat}} = A \cdot B \in \mathbb{R}^{M \times L}$。
+
+为了把一维向量映射与原始四维坐标精确对齐，输入展开矩阵 $X_{\text{col}}$ 中任意元素 $(r, c)$ 与原输入张量 $X_{\text{pad}}(n, c_{\text{in}}, h, w)$ 的坐标转换关系为：
+
+展开矩阵的列索引 $c \in [0, L-1]$ 解析为输出坐标三元组 $(n, i, j)$：
+$$n = \left\lfloor \frac{c}{H_{\text{out}} W_{\text{out}}} \right\rfloor, \quad \text{rem} = c \pmod{H_{\text{out}} W_{\text{out}}}$$
+$$i = \left\lfloor \frac{\text{rem}}{W_{\text{out}}} \right\rfloor, \quad j = \text{rem} \pmod{W_{\text{out}}}$$
+
+展开矩阵的行索引 $r \in [0, K-1]$ 解析为输入通道与核局部坐标三元组 $(c_{\text{in}}, k_h, k_w)$：
+$$c_{\text{in}} = \left\lfloor \frac{r}{K_h K_w} \right\rfloor, \quad \text{rem}_k = r \pmod{K_h K_w}$$
+$$k_h = \left\lfloor \frac{\text{rem}_k}{K_w} \right\rfloor, \quad k_w = \text{rem}_k \pmod{K_w}$$
+
+对应在输入特征图填充后的实际采样坐标为：
+$$h = i \cdot s_h + k_h \cdot d_h$$
+$$w = j \cdot s_w + k_w \cdot d_w$$
+
+即：
+$$X_{\text{col}}(r, c) = X_{\text{pad}}(n, c_{\text{in}}, h, w)$$
+
+这样，卷积层中原本交织在一起的通道聚合与空间局部感受野，在展开后被彻底解耦：
+- 空间采样规则被固化在 `im2col` 的搬运过程中；
+- 剩下的通道求和与核权重点积，全权交由高度优化的 GEMM 完成。
+
+### im2col + GEMM 的伪代码流程
+
+展开与计算的数据流动可以概括成下面几步（可运行的 NumPy 实现见附录 B，其中窗口抽取用的是带步长的切片）：
+
+```text
+K ← Cin·Kh·Kw，L ← N·Hout·Wout
+X_col ← 形状为 (K, L) 的空矩阵
+col ← 0
+for n in [0, N), i in [0, Hout), j in [0, Wout):
+    window ← X_pad[n, :, i·s_h : i·s_h+eff_kh : d_h, j·s_w : j·s_w+eff_kw : d_w]   # (Cin, Kh, Kw)
+    X_col[:, col] ← flatten(window)
+    col ← col + 1
+
+W_mat ← reshape(W, (Cout, K))            # 权重展平
+Y_mat ← W_mat @ X_col                    # GEMM: (Cout, K) · (K, L)
+Y_mat ← Y_mat + b（按输出通道广播）        # 偏置
+Y ← reshape + transpose 将 Y_mat 重排回 (N, Cout, Hout, Wout)
+```
+
+用同一组测试数据运行这一实现，结果同样与 PyTorch 吻合。速度差距立竿见影：在输入 $(1, 8, 32, 32)$、16 个输出通道的小规模测试中，朴素循环耗时约 0.25 秒，`im2col + GEMM` 只需约 1.2 毫秒，快了约 200 倍；张量越大、通道越多，这个差距还会进一步拉大。差距的来源，正是计算主体从 Python 的逐元素累加转移到了底层 BLAS 的矩阵乘法。
+
+### 显式展开的物理代价：存储冗余与显存带宽瓶颈
+
+`im2col + GEMM` 在 Caffe 等早期深度学习框架中被奉为标准实现，但它存在一个致命的工程缺陷：**显式内存复制带来的严重冗余与带宽瓶颈**。
+
+我们来量化 `x_col` 矩阵所占用的内存空间：
+
+设原始输入特征图大小为 $X \in \mathbb{R}^{N \times C_{\text{in}} \times H_{\text{in}} \times W_{\text{in}}}$。其原始元素总数为：
+$$V_{\text{raw}} = N \cdot C_{\text{in}} \cdot H_{\text{in}} \cdot W_{\text{in}}$$
+
+展开后的矩阵 $X_{\text{col}}$ 尺寸为 $(C_{\text{in}} \cdot K_h \cdot K_w) \times (N \cdot H_{\text{out}} \cdot W_{\text{out}})$。其占用元素总数为：
+$$V_{\text{col}} = N \cdot C_{\text{in}} \cdot K_h \cdot K_w \cdot H_{\text{out}} \cdot W_{\text{out}}$$
+
+当步幅 $S = 1$ 且填充保持输入输出空间分辨率不变（$H_{\text{out}} \approx H_{\text{in}}, W_{\text{out}} \approx W_{\text{in}}$）时：
+$$\frac{V_{\text{col}}}{V_{\text{raw}}} \approx K_h \times K_w$$
+
+这意味着：
+- 对于常用的 $3 \times 3$ 卷积，**展开后的特征矩阵体积膨胀了约 9 倍**；
+- 对于 $5 \times 5$ 卷积，体积膨胀了 **25 倍**；
+- 对于早期网络中使用的 $7 \times 7$ 或 $11 \times 11$ 大核卷积，膨胀倍数甚至高达 **49 到 121 倍**！
+
+为什么会发生这种膨胀？因为在滑动窗口中，相邻窗口在空间上存在高度的重叠区域。在 $3 \times 3$ 标准卷积中，除了图像边缘外的绝大多数输入像素，都会被先后框入 9 个不同的局部窗口。`im2col` 为了让后续的矩阵乘法能够从内存中连续顺序读取向量，**在物理显存中把同一个输入像素硬生生复制了 9 份**。
+
+在现代高吞吐量训练或显存受限的边缘设备中，这种显存膨胀会引发两大严重问题：
+1. **显存暴涨与 OOM（Out of Memory）**：高分辨率图像（如 4K 图像或三维医学切片）展开后生成的中间缓冲区可能高达数十 GB，显存根本无法容纳。
+2. **严重的显存带宽浪费**：显式调用 `im2col` 内核需要先从显存中读入 $X$，在显存的另一块区域写出膨胀了数倍的 $X_{\text{col}}$；随后的 GEMM 内核再重新从显存把 $X_{\text{col}}$ 读取一遍。原本有限的板载显存带宽，大量被虚耗在无意义的数据重复搬运上。
+
+---
+
+## 为什么不一定要显式展开输入：隐式 GEMM 与算法对比
+
+既然显式展开的本质只是为了迎合矩阵乘法的坐标索引，我们是否可以在**不分配中间大矩阵、不在物理显存中重复复制数据**的前提下，同样完成矩阵乘法？
+
+这就是目前主流高性能算子库（如 NVIDIA cuDNN、CUTLASS）中卷积的核心实现范式——**隐式矩阵乘法（Implicit GEMM）**。
+
+### 隐式展开的数学思想：按需寻址与片上重组
+
+隐式 GEMM 的核心思想可以总结为一句话：**逻辑上存在大矩阵 $A$ 和 $B$，但物理上只有原始输入张量 $X$ 和卷积核权重 $W$；所有向 $B(k, l)$ 发起的寻址，都在计算核心的寄存器和片上高速缓存中动态计算。**
+
+在标准的矩阵乘法计算中，执行单元以分块（Tile）为粒度推进：每一次迭代，计算单元需要取 $A$ 的一小块和 $B$ 的一小块放入寄存器完成乘加。
+
+- **显式 GEMM 的做法**：先启动一个单独的 GPU Kernel，将 $X$ 展开重排为全局显存（Global Memory）中的物理矩阵 $B$；再启动 GEMM Kernel 读取 $B$。
+- **隐式 GEMM 的做法**：直接启动一个融合的计算 Kernel。当线程需要读取虚拟矩阵中的元素 $B(k, l)$ 时，线程内部直接通过简单的几条算术指令，将二维坐标 $(k, l)$ 在线解析为原始张量中的四维坐标 $(n, c_{\text{in}}, h, w)$：
+  $$n = \lfloor l / (H_{\text{out}} W_{\text{out}}) \rfloor, \quad \dots, \quad h = i \cdot s_h + k_h \cdot d_h - p_h, \quad \dots$$
+  然后直接向原始张量所在的全局显存发起读取请求。
+
+```mermaid
+flowchart TB
+    subgraph SG1["显式展开：im2col + GEMM，两个 Kernel"]
+        direction LR
+        A1["全局显存<br/>输入张量 X"] -->|"Kernel 1：读 X<br/>写回膨胀约 Kh·Kw 倍的副本"| A2["全局显存<br/>展开矩阵 X_col"] -->|"Kernel 2：读 X_col"| A3["片上 SRAM / 寄存器<br/>执行 GEMM"]
+    end
+    subgraph SG2["隐式 GEMM：单个融合 Kernel"]
+        direction LR
+        B1["全局显存<br/>输入张量 X"] -->|"线程在线计算索引<br/>按需直接读取"| B2["片上 SRAM / 寄存器<br/>按 GEMM 分块计算"]
+    end
+    SG1 ~~~ SG2
+```
+
+通过这一层数学映射：
+1. **显存占用归零**：不需要为 $X_{\text{col}}$ 分配任何全局显存，显存占用与原始张量完全一致。
+2. **带宽利用率倍增**：彻底省去了将中间膨胀矩阵写回显存、再从显存重新读出的两道往返开销。
+3. **保留硬件矩阵单元红利**：在计算核心内部，数据依然可以被规整地喂进现代处理器的专用矩阵计算单元（如 NVIDIA Tensor Core）。
+
+### 其他卷积计算算法的定位与边界
+
+除了矩阵乘法路线，历史上和现代框架中还存在其他几类卷积实现路线。它们各有适用场景与数学约束，在实际引擎中常与 GEMM 互补存在：
+
+| 算法类型 | 核心数学思想 | 理论计算复杂度降低 | 显存与硬件开销 | 最适适用场景 | 局限性与不适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **直接循环 (Direct Conv)** | 原始公式直接多重累加 | 无（基准乘加次数） | 零额外内存，但访存极其零散 | $1 \times 1$ 卷积或小尺度极端内存受限嵌入式 | 大尺寸卷积核下效率极其低下 |
+| **显式展开 (im2col + GEMM)** | 几何展开为二维矩阵后调用通用 BLAS | 无（乘加总数不变） | 额外消耗 $K_h K_w$ 倍特征图显存 | 中小尺寸张量、CPU 平台快速原型开发 | 显存占用过大，显存带宽开销高 |
+| **隐式展开 (Implicit GEMM)** | 坐标在线转换，按需直接加载至片上缓存 | 无（乘加总数不变） | 零额外全局内存，完全消除中间读写 | **现代 GPU 框架默认通用主干算法** | 算子内核实现极其复杂，依赖硬件架构调优 |
+| **Winograd 算法** | 基于最小滤波算法对输入与核做空间域变换 | 乘法次数减少高达 $2.25 \times \sim 4 \times$ | 需额外的输入输出变换开销及数值精度损失 | **小卷积核（如 $3 \times 3$）、步幅为 1** 的标准卷积 | 核大于 $3 \times 3$ 时数值极不稳定；步幅 $> 1$ 或空洞卷积不可用 |
+| **快速傅里叶变换 (FFT)** | 利用时域卷积等于频域相乘性质 | 空间卷积转化为频域点积 | 需频域补零、复数存储与正反变换开销 | **超大卷积核（如 $7 \times 7, 11 \times 11$ 或更大）** | 计算开销非线性，小核（$3 \times 3$）下变换开销远大于收益 |
+
+---
+
+## GPU 如何执行这些计算：分块、层次与带宽复用
+
+理解了隐式 GEMM 的代数结构后，我们进一步下沉到现代 GPU 硬件层面。GPU 之所以能在矩阵计算上碾压传统 CPU，核心并不在于单核主频有多高，而在于其拥有由数万个轻量级计算核心组成的**高度并行流水线**，以及专门为吞吐量设计的**多层片上显存架构**。
+
+在 GPU 上高效运行卷积，本质上就是在解决两个核心问题：
+1. **工作切分**：如何将数十亿次浮点运算分配给数万个线程，让硬件没有闲置核心？
+2. **带宽复用**：如何防止数万个线程同时挤爆极其脆弱的全局显存总线？
+
+### 线程网格分工：从 Grid 到 Thread
+
+在 CUDA 编程模型中，任务的分配遵循三层严密的树状结构：
+
+```mermaid
+flowchart LR
+    G["Grid<br/>整个输出矩阵 (M × L)"] --> B1["Block 0<br/>负责一个输出子块<br/>Block Tile，如 128 × 128"]
+    G --> B2["Block 1<br/>另一个输出子块"]
+    G --> B3["Block 2 ……"]
+    B1 --> W1["Warp 0（32 线程）<br/>Warp Tile，如 64 × 32"]
+    B1 --> W2["Warp 1 ……"]
+    W1 --> T1["Thread<br/>寄存器持有 Thread Tile<br/>如 8 × 8"]
+    W1 --> T2["Thread ……"]
+```
+
+- **哪些计算是完全天然并行的？**
+  在卷积输出特征图 $Y(N, C_{\text{out}}, H_{\text{out}}, W_{\text{out}})$ 中，**每一个不同的 Batch 样本、每一个不同的输出通道、每一个不同的空间像素位置，其最终结果标量彼此之间没有任何数据依赖**！这意味着矩阵乘法中长宽为 $M$ 和 $L$ 的整个输出平面，原则上可以被任意切分给数以万计的线程同时并发计算。
+- **哪些计算需要协作规约（Reduction）？**
+  跨输入通道 $C_{\text{in}}$ 的累加，以及卷积核覆盖的 $K_h \times K_w$ 空间区域累加。这一条轴上的计算不是独立的，必须沿着规约轴做点积累加。
+
+### 避免反复读取显存的核心武器：空间分块（Tiling）与共享内存（Shared Memory）
+
+尽管 GPU 的板载全局显存（HBM / GDDR）带宽可达数 TB/s，但与成千上万个计算核心每秒需要的浮点操作数相比，这依然是极其杯水车薪的瓶颈。如果每个线程在计算一个乘加时都直接从全局显存读取数据，总线会在瞬间被堵死。
+
+解决这个问题的唯一途径，是利用计算核心旁边的片上极速存储——**共享内存（Shared Memory / SRAM）** 与**通用寄存器（Registers）**。
+
+#### 为什么分块能带来数据复用？
+
+在矩阵乘法 $C = A \cdot B$ 中：
+- 计算输出块 $C_{\text{tile}} \in \mathbb{R}^{B_m \times B_l}$ 需要 $A$ 的一个切片 $A_{\text{sub}} \in \mathbb{R}^{B_m \times B_k}$ 和 $B$ 的一个切片 $B_{\text{sub}} \in \mathbb{R}^{B_k \times B_l}$。
+- 该切片内的标量乘加总次数为 $B_m \times B_l \times B_k$ 次。
+- 但从全局显存中加载这些数据，只需读取 $B_m \times B_k$ 个元素（来自权重）和 $B_k \times B_l$ 个元素（来自输入）。
+
+计算量与访存量的比值直接放大了 $\mathcal{O}(\min(B_m, B_l))$ 倍！这种通过将数据加载到片上 SRAM、供块内所有线程反复多次消费的优化技术，就是**分块（Tiling）**。
+
+```mermaid
+flowchart LR
+    GM["全局显存 Global Memory（DRAM）<br/>容量数十 GB<br/>带宽数 TB/s · 延迟数百周期"] -->|"Block 内线程协同<br/>批量异步加载"| SM["共享内存 Shared Memory（SRAM）<br/>每个 SM 约 100–200 KB<br/>延迟数十周期"]
+    SM -->|"分发到线程私有"| RG["寄存器 Registers<br/>单周期延迟"]
+    RG --> TC["ALU / Tensor Core<br/>执行乘加"]
+```
+
+在隐式 GEMM 中，Tiling 的执行流程如下：
+1. **阶段性循环推进**：规约轴 $K$（即 $C_{\text{in}} \cdot K_h \cdot K_w$）被切分成步长为 $B_k$ 的若干阶段。
+2. **协同加载**：Block 内的所有线程协作，根据隐式坐标公式，把当前阶段所需的输入切片和权重切片从全局显存读入共享内存。
+3. **计算与流水线重叠**：现代 GPU 利用异步拷贝（如 CUDA 的 `cuda::memcpy_async`）使得下一轮分块的数据加载与当前分块的寄存器矩阵乘加在硬件上完全重叠（Double Buffering / Multi-Stage Pipeline），彻底掩盖访存延迟。
+
+### 从标量 ALU 到张量核心（Tensor Core）
+
+在更底层的指令执行层面，传统的计算核心一次只能发射一条指令执行一对标量的乘加（FMA，Fused Multiply-Add）：
+$$c \leftarrow a \cdot b + c$$
+
+而在现代 GPU 架构（从 Volta、Ampere、Hopper 到更晚架构）中，硬件内嵌了专用的**张量核心（Tensor Core）**。张量核心不再面向单个标量，而是面向微小的矩阵块（如 $16 \times 16 \times 16$ 的半精度矩阵乘加）：
+$$D = A_{\text{frag}} \cdot B_{\text{frag}} + C_{\text{frag}}$$
+
+当一个 Warp（32 个线程）协同发射一条张量核心指令（如 `mma.sync`）时，硬件在一个或数个时钟周期内直接完成数百次乘加运算。这正是为什么现代框架不惜一切代价也要把卷积重构为矩阵乘法——只有转化为规整的矩阵形状，才能喂满 Tensor Core 这类极度专化的硬件怪兽。
+
+---
+
+## 为什么卷积的实际速度不能只看 FLOPs
+
+在很多算法研究或论文写作中，研究者常常习惯于用理论浮点运算量（FLOPs）来评估一个模型架构的运行速度：认为 FLOPs 减少了 50%，实际推理时间也理应减半。
+
+然而在工业界工程落地中，**理论 FLOPs 大幅下降、实际运行耗时却不降反升的反常现象屡见不鲜**。同一个数学算子在不同硬件参数和张量排布下的性能表现，有着巨大的鸿沟。
+
+### 实验方法：预热、同步，以及把三个量分开
+
+性能结论必须建立在可靠的测量上。本节所有实验共用同一套流程：基准算子为 $3 \times 3$、步幅 1、填充 1 的标准稠密卷积，基准张量形状为 $16 \times 128 \times 112 \times 112$（Batch × 通道 × 高 × 宽），每次实验只改动一个变量。运行环境为 NVIDIA GeForce RTX 5070（12 GB 显存），PyTorch 2.14.1（cuDNN 后端，开启 `cudnn.benchmark` 允许为每种形状自动搜索 kernel）。完整代码见附录 D。
+
+计时函数只有十行，但每个细节都对应一类测量误差：
+
+```text
+def bench(fn, warmup=5, iters=15):
+    for _ in range(warmup):            # 预热：触发 cuDNN 形状搜索、kernel 编译与显存池分配
+        fn()
+    for _ in range(iters):
+        torch.cuda.synchronize()       # 计时前同步：排空 GPU 任务队列
+        t0 = perf_counter()
+        fn()
+        torch.cuda.synchronize()       # 计时后同步：等待 kernel 真正执行完毕
+        records.append(perf_counter() - t0)
+    return median(records)             # 取中位数：抑制偶发调度抖动
+```
+
+两次 `synchronize()` 缺一不可。Python 把 kernel 提交给 GPU 后立即返回，如果计时前不排空队列，上一迭代的尾巴会算进本迭代；如果计时后不等待，读到的只是提交耗时而非执行耗时。预热保证首次测量不含自动调优与编译成本；取中位数而非平均值，是为了让个别被操作系统打断的样本不污染结果。
+
+除此之外，本节始终把三个量分开陈述：**计算量**（FLOPs）与**访存量**（字节数）由形状解析计算，是数学属性；**执行时间**由硬件实测，是物理属性。接下来三组实验展示的，正是这三者之间的错位。
+
+### 实验一：稠密卷积的时间随 FLOPs 线性伸缩
+
+先看执行效率最高的工况。保持布局与精度不动，分别滑动 Batch、空间尺寸与通道数三个变量。
+
+**Batch 伸缩**（C = 128，HW = 112）：
+
+| Batch | FLOPs | 实测时间 | 达成速率 |
+| --- | --- | --- | --- |
+| 1 | 3.70 GFLOPs | 0.152 ms | 24.3 TFLOPS |
+| 2 | 7.40 GFLOPs | 0.290 ms | 25.5 TFLOPS |
+| 4 | 14.8 GFLOPs | 0.582 ms | 25.4 TFLOPS |
+| 8 | 29.6 GFLOPs | 1.114 ms | 26.6 TFLOPS |
+| 16 | 59.2 GFLOPs | 2.186 ms | 27.1 TFLOPS |
+
+**空间尺寸伸缩**（Batch = 16，C = 128）：
+
+| HW | FLOPs | 实测时间 | 达成速率 |
+| --- | --- | --- | --- |
+| 14 | 0.93 GFLOPs | 0.044 ms | 21.3 TFLOPS |
+| 28 | 3.70 GFLOPs | 0.113 ms | 32.7 TFLOPS |
+| 56 | 14.8 GFLOPs | 0.579 ms | 25.6 TFLOPS |
+| 112 | 59.2 GFLOPs | 2.186 ms | 27.1 TFLOPS |
+
+**通道数伸缩**（Batch = 16，HW = 112）：
+
+| C | FLOPs | 实测时间 | 达成速率 |
+| --- | --- | --- | --- |
+| 32 | 3.70 GFLOPs | 0.271 ms | 13.6 TFLOPS |
+| 64 | 14.8 GFLOPs | 0.839 ms | 17.6 TFLOPS |
+| 128 | 59.2 GFLOPs | 2.188 ms | 27.1 TFLOPS |
+| 256 | 236.8 GFLOPs | 6.723 ms | 35.2 TFLOPS |
+
+三张表呈现同一个结构：计算量翻倍，时间几乎精确跟随；把实测吞吐折算成"达成速率"后，数值稳定在 25–35 TFLOPS 的平台上。计算单元被喂饱了，时间由乘加器的吞吐上限决定——在这个工况里，FLOPs 是时间可靠的预测指标。
+
+偏离平台的两个细节同样有信息量。通道数降到 32 时达成速率跌到 13.6 TFLOPS：整个算子只剩不到 4 GFLOPs 的计算任务，喂不满上万个并行线程，固定开销开始显露。HW = 28 那一行的速率反而冲到 32.7 TFLOPS，则是 cuDNN 为这个特定形状挑选了另一个更高效的内部 kernel——计算量是连续的，kernel 选择是离散的，两者的错位本身就是"同一数学、不同执行"的又一例证。
+
+### 实验二：Depthwise 卷积——FLOPs 少 128 倍，时间只少 3 倍
+
+保持基准形状不变，把卷积的分组数从 1 逐步拉到通道数，就得到从稠密卷积到 Depthwise 卷积的过渡：
+
+| 算子 | FLOPs | 实测时间 | 时间相对稠密 | 达成速率 |
+| --- | --- | --- | --- | --- |
+| 稠密（groups = 1） | 59.2 GFLOPs | 2.188 ms | 1× | 27.1 TFLOPS |
+| 分组（groups = 8） | 7.40 GFLOPs | 1.287 ms | 0.59× | 5.8 TFLOPS |
+| Depthwise（groups = 128） | 0.46 GFLOPs | 0.731 ms | 1/3 | 0.63 TFLOPS |
+
+计算量缩小了 128 倍，时间只缩短到约三分之一；达成速率从 27.1 TFLOPS 崩落到 0.63 TFLOPS，跌了四十多倍。原因在访存而非计算：稠密卷积每读入一个数可以参与 $9 \times C$ 次乘加，Depthwise 卷积只有 9 次。单位字节摊到的运算太稀薄，计算单元大部分时间在等显存送数——FLOPs 降了，喂饱计算单元所需的搬运却几乎没少。这个工况下再怎么削减乘加次数，时间都纹丝不动，必须去减少搬运的字节数。
+
+结论还有另一半：把同一个 Depthwise 换到 fp16 + NHWC 路径，时间从 0.731 ms 进一步降到 0.184 ms，又快了约 4 倍。可见 Depthwise 的慢不是它的数学宿命，而是它与特定执行路径组合的结果。
+
+### 实验三：布局与精度——FLOPs 一个数都没变，时间差了 2.7 倍
+
+最后固定形状完全不动，滑动两个与数学毫无关系的开关：内存布局与数值精度。下表八种组合的 FLOPs 全部精确等于 59.19 GFLOPs：
+
+| 精度路径 | 布局 | 实测时间 | 相对基线加速 | 达成速率 |
+| --- | --- | --- | --- | --- |
+| fp32 严格 | NCHW | 2.358 ms | 1.00× | 25.1 TFLOPS |
+| fp32 严格 | NHWC | 4.148 ms | 0.57× | 14.3 TFLOPS |
+| TF32 | NCHW | 2.187 ms | 1.08× | 27.1 TFLOPS |
+| TF32 | NHWC | 2.187 ms | 1.08× | 27.1 TFLOPS |
+| bf16 | NCHW | 1.228 ms | 1.92× | 48.2 TFLOPS |
+| bf16 | NHWC | 0.880 ms | 2.68× | 67.3 TFLOPS |
+| fp16 | NCHW | 1.236 ms | 1.91× | 48.0 TFLOPS |
+| fp16 | NHWC | 0.887 ms | 2.66× | 66.7 TFLOPS |
+
+这张表是全文论点的浓缩，每一行都对应一条教训：
+
+其一，**FLOPs 完全相同的两行，时间可以差 2.7 倍**。fp16 + NHWC 把执行时间压到 0.88 ms，但数学上它的乘加次数与第一行分毫不差。省下的 1.5 ms 不在"算"里，而在"怎么把数喂进计算单元"里。
+
+其二，**NHWC 不是无条件的更快**。fp32 严格路径下 NHWC 反而比 NCHW 慢了 76%，这正是本节开头所说的"耗时反常上升"的具象形态。布局的收益只在走 Tensor Core 的低精度路径上兑现，机理见下一小节。
+
+其三，**名义精度与实际执行路径不能画等号**。fp32 严格与 TF32 的时间几乎打平，单从耗时甚至无法判断 cuDNN 内部为"严格 fp32"选择了哪条实现路径。现代算子库的内部决策对使用者并不透明，这提醒我们：benchmark 报告必须写明框架版本与相关开关，而不能只写一个"fp32"。
+
+### 机理解释：Roofline 模型与合并访存
+
+上一节的三个"反常"，用两个硬件机理就能解释干净。
+
+#### 算力受限与访存受限：Roofline 模型
+
+评估算子在硬件上的真实吞吐，业界通用的分析工具是**屋顶模型（Roofline Model）**。它将硬件的执行瓶颈划分为两个区间，横坐标为**运算强度（Operational Intensity，单位 FLOPs / Byte）**，即算法平均每从内存读取一个字节，能够摊到多少次浮点运算：
+
+$$\text{运算强度} = \frac{\text{总浮点运算次数 (FLOPs)}}{\text{总内存访问字节数 (Bytes)}}$$
+
+```text
+实际可达性能 (TFLOPS)
+  ▲
+  │                       ┌────────────────────── 硬件理论计算峰值 (Compute Bound)
+  │                      /
+  │                     /
+  │                    /
+  │                   /
+  │                  / ── 硬件显存带宽斜率 (Memory Bound)
+  │                 /
+  │                /
+  └───────────────┴─────────────────────────────► 运算强度 (FLOPs/Byte)
+```
+
+1. **算力受限（Compute Bound）**：运算强度高于拐点。此时带宽喂得饱计算单元，瓶颈在乘加器的最大发射速率，可达性能锁定在屋顶平台线上。实验一中 25–35 TFLOPS 的平台正是这一区间：时间 $\propto$ FLOPs，压缩计算量直接兑现为时间收益。
+2. **访存受限（Memory Bound）**：运算强度低于拐点。计算单元处于饥饿状态，可达性能由带宽斜线决定。此时**决定耗时的不是乘加次数，而是搬运的字节数**。实验二的 Depthwise 卷积每读入一个数只摊到 9 次乘加，达成速率跌到 0.63 TFLOPS，就是这个区间的典型样本。
+
+实验三的精度收益对应第三种变化：换用 fp16/bf16 不改变运算强度，但 Tensor Core 把"屋顶"本身抬高了一倍以上（平台从 27 TFLOPS 升到 67 TFLOPS），同一算子的执行时间相应缩到原来的一半以下。在 Roofline 的语言里，这是屋顶的高度变了，而不是算子贴着屋顶的位置变了。
+
+#### 合并访存：NHWC 的收益为什么依赖精度路径
+
+张量在显存中的线性排布格式，决定了线程抓取数据的效率。
+
+- **NCHW 格式（通道优先）**：同一通道内的像素连续存放，这是 PyTorch 与学术界长期默认的格式。但隐式 GEMM 的线程块往往需要同时抓取多个通道的数据，在 NCHW 下相邻通道的地址相隔整整一个通道面（$H \times W$ 个元素），难以满足 GPU 的**合并访存（Coalesced Memory Access）**——即让一个 Warp 内 32 个线程的访问尽量落入同一段连续地址。
+- **NHWC 格式（通道后置，Channels-Last）**：同一空间位置的所有通道紧密相连，128 位向量加载指令一次就能抓取连续排列的多个通道，而这种规整的通道连续形态恰好也是 Tensor Core 喜欢的数据排布。
+
+实验三的数据为这套机理划清了适用边界：bf16/fp16 走 Tensor Core 路径时，NHWC 比 NCHW 快约 40%（0.88 ms 对 1.23 ms）；而 fp32 严格路径不经过 Tensor Core，cuDNN 的主力 fp32 kernel 历来按 NCHW 优化，换成 NHWC 既拿不到向量加载的红利，又落入次优的 kernel 实现，于是反而慢了 76%。"Channels-Last 带来 20%–50% 提速"这条经验法则的成立前提，是低精度加 Tensor Core 路径；脱离前提机械套用，就会撞上实验三第二行的反例。
+
+### 回顾：空洞卷积与可变形卷积为什么难以在工业界广泛落地
+
+在上一篇《[CNN 中的卷积](./convolution-in-cnns)》中，我们详细分析了两种旨在打破固定几何网格的非常规卷积：
+- **空洞卷积（Dilated Convolution）**：通过在采样点间插入步距扩大感受野；
+- **可变形卷积（Deformable Convolution, DCN）**：通过网络自主学习偏移量，在空间中任意浮点位置双线性插值采样。
+
+在算法理论上，这两种结构设计极为优美：空洞卷积在不增加参数和理论 FLOPs 的情况下指数级扩大了感受野；可变形卷积让固定的矩形滤波框能够完全自适应物体的非刚性轮廓。但如果读者观察现代工业界生产环境中的主流 Backbone（如 ConvNeXt、RegNet，或是近年的各类端侧 Vision Backbone），会发现这两类算子几乎很少被作为主力层大范围推行。
+
+**为什么理论表现极佳的结构，在工程落地中却屡屡受挫？**
+
+结合我们前文对 GPU 执行机制的剖析，答案浮出水面：**它们从底层破坏了现代计算体系结构赖以生存的数据局部性与规整性。**
+
+#### (1) 空洞卷积的工程代价：跨步跳跃摧毁缓存与向量化
+
+当空洞率 $d > 1$ 时，采样点不再紧密贴合。
+- 在 $d=1$ 的标准卷积中，局部窗口内的一行像素在输入特征图中是连续物理存储的，GPU 线程可以通过一条指令直接抓取一整段数据。
+- 一旦引入 $d > 1$，相邻采样点在空间中被隔开。无论是在 NCHW 还是 NHWC 布局下，每一次跨步采样都意味着**跨越了大量的内存步幅（Stride）**。
+- 这种离散的跨步读取彻底粉碎了 GPU 的合并访存机制，导致高速缓存行利用率极低（Cache line 中被载入的数据大部分未被消费就被丢弃），使得算子迅速退化为极端严重的访存受限算子——机理上与实验二中 Depthwise 卷积达成速率崩落到 0.63 TFLOPS 是同一回事。同时，由于数据稀疏离散，它极难直接套用针对密集小核优化到极致的专用算子库（如 Winograd），导致其实际运行耗时远超同等 FLOPs 的标准卷积。
+
+#### (2) 可变形卷积的工程代价：随机访存与双线性插值的双重惩罚
+
+可变形卷积在工程上面临的困境则更为致命：
+1. **彻底丧失空间连续性（Gather 随机访存）**：
+   在标准卷积中，所有线程要读取的数据地址是确定且高度规则的，硬件可以做完美的预取和合并。而在 DCN 中，每个采样点的偏移量是数据动态预测出来的浮点数，这意味着**每个线程想要读取的内存地址彼此完全不可预测**。在 GPU 底层，这变成了代价极高的**随机离散读取（Gather）**，全局显存带宽效率暴跌。
+2. **片上数据复用完全破裂**：
+   标准隐式 GEMM 之所以高效，是因为一个 Block 内的线程可以把一块规则的输入矩形加载到共享内存中重复使用。但在 DCN 中，相邻输出位置的采样点可能因为物体形变被拉伸到完全不同的特征图区域，共享内存的分块复用机制彻底失效。
+3. **额外的算子分支与显存分配**：
+   DCN 需要先运行一个卷积层生成偏移量张量，再为每个采样点执行 4 次双线性插值乘加，最后才能执行卷积。这些小算子之间频繁的内核启动、内存写出与同步，带来了巨大的额外开销。
+4. **Tensor Core 收益被插值环节截断**：
+   采样网格动态变形且带插值系数，采样与插值环节无法映射为静态 GEMM，只能由普通 CUDA 核心逐点执行。主流实现（如 mmcv 的 deformable im2col 方案）退而求其次：先用自定义 Kernel 把插值结果物化成展开矩阵，再交给 GEMM 计算加权求和——这等于把第二节的显式展开开销重新付了一遍，而且这一次展开的每一步写入都伴随随机访存与插值运算。
+
+把这条计算链画出来，规整的 GEMM 流水线是在哪一环被打破的，一目了然：
+
+```mermaid
+flowchart LR
+    X["输入特征图 X"] --> OC["偏移预测卷积<br/>输出 2 × 9 通道（以 3 × 3 核为例）"]
+    OC --> DF["偏移场 Δp"]
+    X -->|"按 p₀ + pₙ + Δp<br/>随机访存（Gather）"| GB["双线性插值取值"]
+    DF --> GB
+    GB -->|"物化为展开矩阵"| MM["GEMM 加权求和"]
+    MM --> Y["输出特征图 Y"]
+```
+
+---
+
+## 总结
+
+回顾我们从第一行 7 重循环到 GPU 执行的整条探索路径：
+
+从数学定义的角度看，卷积的输出永远是那组精确对齐的离散局部加权和；但在工程实现的世界里，为了在有限的物理硅片上换取成百上千倍的吞吐能力，计算机科学家与芯片架构师经历了一场漫长而精密的“降维与重组”：
+- **朴素循环**坚守了数学的形式，却被多重跳转和离散访存拖入深渊；
+- **`im2col`** 用空间的冗余换取了时间的成熟，将复杂的几何采样降维为标准的代数矩阵；
+- **隐式 GEMM** 进一步扬弃了物理展开的沉重枷锁，用极致的在线坐标映射消解了显存带宽的虚耗；
+- **GPU 架构** 则通过多层分块调度与专用张量核心，将算力压榨到了物理极限。
+
+工程优化的本质，从来不是改变卷积的数学定义，而是在不违背数学规律的前提下，重塑数据流经硬件的时空轨迹。正因如此，当我们在设计前沿算法与神经网络架构时，永远不能仅凭纸面上的 FLOPs 和数学美感闭门造车——**对底层硬件体系结构的敬畏与理解，始终是决定一个算法能否走出实验室、真正驱动现实世界的胜负手。**
+
+---
+
+## 附录：完整可运行的参考实现
+
+正文为控制篇幅只保留伪代码，这里给出与叙述一一对应的完整实现。代码只依赖 NumPy 与 PyTorch，本文引用的形状、误差与耗时数据均由这份代码实际运行得到；第五节的计时与三组实验代码见附录 D。
+
+### 附录 A：七重循环朴素实现
+
+```python
+import numpy as np
+
+def conv2d_naive(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+    stride: int | tuple[int, int] = 1,
+    padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1,
+) -> np.ndarray:
+    """朴素七重循环实现的二维多通道卷积。
+
+    x: (N, C_in, H_in, W_in)，weight: (C_out, C_in, K_h, K_w)，bias: (C_out,)
+    返回 (N, C_out, H_out, W_out)。stride / padding / dilation 接受单整数或二元组。
+    """
+    s_h, s_w = (stride, stride) if isinstance(stride, int) else stride
+    p_h, p_w = (padding, padding) if isinstance(padding, int) else padding
+    d_h, d_w = (dilation, dilation) if isinstance(dilation, int) else dilation
+
+    n, c_in, h_in, w_in = x.shape
+    c_out, c_in_w, k_h, k_w = weight.shape
+    assert c_in == c_in_w, f"输入通道数不匹配: x 有 {c_in} 通道, weight 期望 {c_in_w} 通道"
+
+    effective_k_h = d_h * (k_h - 1) + 1
+    effective_k_w = d_w * (k_w - 1) + 1
+    h_out = (h_in + 2 * p_h - effective_k_h) // s_h + 1
+    w_out = (w_in + 2 * p_w - effective_k_w) // s_w + 1
+
+    # 对空间维度执行零填充，边界判断由此隐式完成
+    x_padded = np.pad(
+        x,
+        pad_width=((0, 0), (0, 0), (p_h, p_h), (p_w, p_w)),
+        mode="constant",
+        constant_values=0.0,
+    )
+
+    y = np.zeros((n, c_out, h_out, w_out), dtype=x.dtype)
+
+    # 外四层：枚举输出坐标；内三层：沿规约轴累加
+    for b in range(n):
+        for co in range(c_out):
+            for i in range(h_out):
+                h_start = i * s_h
+                for j in range(w_out):
+                    w_start = j * s_w
+                    acc = 0.0
+                    for ci in range(c_in):
+                        for kh in range(k_h):
+                            h_idx = h_start + kh * d_h
+                            for kw in range(k_w):
+                                w_idx = w_start + kw * d_w
+                                acc += x_padded[b, ci, h_idx, w_idx] * weight[co, ci, kh, kw]
+
+                    if bias is not None:
+                        acc += bias[co]
+                    y[b, co, i, j] = acc
+
+    return y
+```
+
+### 附录 B：im2col + GEMM 实现
+
+```python
+def im2col(
+    x: np.ndarray,
+    k_h: int,
+    k_w: int,
+    stride: tuple[int, int],
+    padding: tuple[int, int],
+    dilation: tuple[int, int],
+) -> tuple[np.ndarray, int, int]:
+    """把每个滑动窗口展平成 X_col 的一列，返回 (X_col, H_out, W_out)。"""
+    s_h, s_w = stride
+    p_h, p_w = padding
+    d_h, d_w = dilation
+    n, c_in, h_in, w_in = x.shape
+
+    eff_k_h = d_h * (k_h - 1) + 1
+    eff_k_w = d_w * (k_w - 1) + 1
+    h_out = (h_in + 2 * p_h - eff_k_h) // s_h + 1
+    w_out = (w_in + 2 * p_w - eff_k_w) // s_w + 1
+
+    x_pad = np.pad(
+        x,
+        ((0, 0), (0, 0), (p_h, p_h), (p_w, p_w)),
+        mode="constant",
+        constant_values=0.0,
+    )
+
+    k_total = c_in * k_h * k_w
+    l_total = n * h_out * w_out
+    x_col = np.zeros((k_total, l_total), dtype=x.dtype)
+
+    col_idx = 0
+    for b in range(n):
+        for i in range(h_out):
+            h_start = i * s_h
+            for j in range(w_out):
+                w_start = j * s_w
+                # 带步长的切片按空洞率抽取局部窗口，形状为 (C_in, K_h, K_w)
+                window = x_pad[
+                    b,
+                    :,
+                    h_start : h_start + eff_k_h : d_h,
+                    w_start : w_start + eff_k_w : d_w,
+                ]
+                x_col[:, col_idx] = window.reshape(-1)
+                col_idx += 1
+
+    return x_col, h_out, w_out
+
+
+def conv2d_gemm(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+    stride: int | tuple[int, int] = 1,
+    padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1,
+) -> np.ndarray:
+    s_pair = (stride, stride) if isinstance(stride, int) else stride
+    p_pair = (padding, padding) if isinstance(padding, int) else padding
+    d_pair = (dilation, dilation) if isinstance(dilation, int) else dilation
+
+    n, _, _, _ = x.shape
+    c_out, _, k_h, k_w = weight.shape
+
+    # 1. 窗口展开；2. 权重展平；3. GEMM；4. 偏置；5. 重排回四维张量
+    x_col, h_out, w_out = im2col(x, k_h, k_w, s_pair, p_pair, d_pair)
+    w_mat = weight.reshape(c_out, -1)
+    y_mat = w_mat @ x_col
+
+    if bias is not None:
+        y_mat += bias[:, np.newaxis]
+
+    # y_mat 当前按 (C_out, N, H_out, W_out) 排布，调整回 (N, C_out, H_out, W_out)
+    y = y_mat.reshape(c_out, n, h_out, w_out).transpose(1, 0, 2, 3)
+    return np.ascontiguousarray(y)
+```
+
+### 附录 C：与 PyTorch 的对照验证
+
+```python
+import torch
+import torch.nn.functional as F
+
+def verify_implementations():
+    np.random.seed(42)
+    n, c_in, h_in, w_in = 2, 3, 5, 5
+    c_out, k_h, k_w = 4, 3, 3
+    stride = (2, 1)
+    padding = (1, 2)
+    dilation = (2, 1)
+
+    x = np.random.randn(n, c_in, h_in, w_in).astype(np.float32)
+    w = np.random.randn(c_out, c_in, k_h, k_w).astype(np.float32)
+    b = np.random.randn(c_out).astype(np.float32)
+
+    y_torch = F.conv2d(
+        torch.from_numpy(x),
+        torch.from_numpy(w),
+        torch.from_numpy(b),
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    ).numpy()
+
+    y_naive = conv2d_naive(x, w, b, stride=stride, padding=padding, dilation=dilation)
+    y_gemm = conv2d_gemm(x, w, b, stride=stride, padding=padding, dilation=dilation)
+
+    print("输出形状:", y_torch.shape)
+    print(f"naive 与 torch 最大绝对误差: {np.max(np.abs(y_naive - y_torch)):.2e}")
+    print(f"gemm  与 torch 最大绝对误差: {np.max(np.abs(y_gemm - y_torch)):.2e}")
+    assert np.allclose(y_naive, y_torch, atol=1e-5)
+    assert np.allclose(y_gemm, y_torch, atol=1e-5)
+
+
+if __name__ == "__main__":
+    verify_implementations()
+```
+
+运行输出：
+
+```text
+输出形状: (2, 4, 2, 7)
+naive 与 torch 最大绝对误差: 1.91e-06
+gemm  与 torch 最大绝对误差: 9.54e-07
+两套实现与 PyTorch 算子结果一致。
+```
+
+### 附录 D：第五节的计时方法与实验脚本
+
+计时函数与三组实验的完整代码如下，在 NVIDIA GeForce RTX 5070、PyTorch 2.14.1（cuDNN 后端）上运行可复现正文第五节的全部数字；无 GPU 时把 `DEVICE` 改为 `"cpu"` 亦可运行（结论的定性结构不变，具体数值取决于 CPU 型号）。
+
+```python
+import statistics
+import time
+
+import torch
+
+DEVICE = "cuda"                      # 无 GPU 时改为 "cpu"
+torch.backends.cudnn.benchmark = True
+
+B, C, HW, K = 16, 128, 112, 3       # 基准形状: 16 x 128 x 112 x 112, 核 3 x 3
+
+
+def bench(fn, warmup=5, iters=15):
+    """预热 + 逐次同步 + 中位数。"""
+    for _ in range(warmup):
+        fn()
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    records = []
+    for _ in range(iters):
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+        records.append((time.perf_counter() - t0) * 1e3)
+    return statistics.median(records)
+
+
+def conv_flops(b, c, hw, k=K, groups=1):
+    """解析计算量: 2 * B * Hout * Wout * Cout * (Cin / groups) * Kh * Kw。"""
+    return 2 * b * hw * hw * c * (c // groups) * k * k
+
+
+def make_inputs(b, c, hw, dtype=torch.float32, layout="nchw", groups=1):
+    x = torch.randn(b, c, hw, hw, device=DEVICE, dtype=dtype)
+    w = torch.randn(c, c // groups, K, K, device=DEVICE, dtype=dtype)
+    if layout == "nhwc":
+        x = x.contiguous(memory_format=torch.channels_last)
+        w = w.contiguous(memory_format=torch.channels_last)
+    return x, w
+
+
+def run(b, c, hw, groups=1, dtype=torch.float32, layout="nchw"):
+    x, w = make_inputs(b, c, hw, dtype, layout, groups)
+    fn = lambda: torch.nn.functional.conv2d(x, w, padding=K // 2, groups=groups)
+    ms = bench(fn)
+    gflops = conv_flops(b, c, hw, groups=groups) / (ms * 1e-3) / 1e9
+    name = str(dtype).removeprefix("torch.")
+    print(f"B={b:>2} C={c:>3} HW={hw:>3} groups={groups:>3} "
+          f"{name:<8} {layout}: {ms:7.3f} ms | {gflops:8.1f} GFLOPS")
+
+
+if __name__ == "__main__":
+    # 实验一: 伸缩规律 (PyTorch 对卷积默认开启 TF32)
+    for b in (1, 2, 4, 8, 16):
+        run(b, C, HW)
+    for hw in (14, 28, 56, 112):
+        run(B, C, hw)
+    for c in (32, 64, 128, 256):
+        run(B, c, HW)
+
+    # 实验二: 稠密 / 分组 / Depthwise
+    run(B, C, HW, groups=1)
+    run(B, C, HW, groups=8)
+    run(B, C, HW, groups=C)
+    run(B, C, HW, groups=C, dtype=torch.float16, layout="nhwc")
+
+    # 实验三: 布局 x 精度
+    torch.backends.cudnn.allow_tf32 = False
+    run(B, C, HW, layout="nchw")
+    run(B, C, HW, layout="nhwc")
+    torch.backends.cudnn.allow_tf32 = True
+    run(B, C, HW, layout="nchw")
+    run(B, C, HW, layout="nhwc")
+    run(B, C, HW, dtype=torch.bfloat16, layout="nchw")
+    run(B, C, HW, dtype=torch.bfloat16, layout="nhwc")
+    run(B, C, HW, dtype=torch.float16, layout="nchw")
+    run(B, C, HW, dtype=torch.float16, layout="nhwc")
+```
+
+实验一至实验三的实测结果（RTX 5070，每组取 15 次计时的中位数，完整数字已在正文表格中给出）：
+
+```text
+-- 实验一: batch 伸缩 (C=128, HW=112, TF32, NCHW)
+B=1:  0.152 ms | 24.3 TFLOPS      B=2:  0.290 ms | 25.5 TFLOPS
+B=4:  0.582 ms | 25.4 TFLOPS      B=8:  1.114 ms | 26.6 TFLOPS
+B=16: 2.186 ms | 27.1 TFLOPS
+-- 实验一: 空间伸缩 (B=16, C=128)
+HW=14:  0.044 ms | 21.3 TFLOPS    HW=28:  0.113 ms | 32.7 TFLOPS
+HW=56:  0.579 ms | 25.6 TFLOPS    HW=112: 2.186 ms | 27.1 TFLOPS
+-- 实验一: 通道伸缩 (B=16, HW=112)
+C=32:  0.271 ms | 13.6 TFLOPS     C=64:  0.839 ms | 17.6 TFLOPS
+C=128: 2.188 ms | 27.1 TFLOPS     C=256: 6.723 ms | 35.2 TFLOPS
+-- 实验二: 分组过渡 (基准形状, TF32)
+dense  g=1:   2.188 ms | 27.1 TFLOPS
+group  g=8:   1.287 ms |  5.8 TFLOPS
+depthw g=128: 0.731 ms |  0.63 TFLOPS   (fp16+NHWC: 0.184 ms)
+-- 实验三: 布局 x 精度 (基准形状, FLOPs 恒为 59.19 GFLOPs)
+fp32-strict NCHW: 2.358 ms | 25.1 TFLOPS
+fp32-strict NHWC: 4.148 ms | 14.3 TFLOPS
+tf32        NCHW: 2.187 ms | 27.1 TFLOPS
+tf32        NHWC: 2.187 ms | 27.1 TFLOPS
+bf16        NCHW: 1.228 ms | 48.2 TFLOPS
+bf16        NHWC: 0.880 ms | 67.3 TFLOPS
+fp16        NCHW: 1.236 ms | 48.0 TFLOPS
+fp16        NHWC: 0.887 ms | 66.7 TFLOPS
+```

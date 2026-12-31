@@ -1,0 +1,326 @@
+---
+sidebar_position: 8
+title: "似然与隐变量：显式密度与证据下界"
+description: "负对数似然与 VAE 的 ELBO：显式密度路径上的边际似然与变分下界。"
+---
+
+# 似然与隐变量：显式密度与证据下界
+
+在实际任务中，我们除了面对单样本分类、结构化对齐与开集度量检索之外，还经常面对一类**概率密度估计与无监督生成**任务：输入是高维无标签数据样本 $x \in \mathbb{R}^D$（如自然图像、音频或文本），系统没有外部标签或检索目标作为监督；模型的核心任务是对整个高维数据生成分布 $p_{\mathrm{data}}(x)$ 进行建模，并能够从中高效采样出符合真实规律的新样本。
+
+在前六篇讨论的所有损失函数中，无论面对的是单点连续回归、逐像素分类、结构化路径折叠，还是在连续几何空间中拉扯不同样本间的相对距离，系统的根本使命几乎全是对给定的输入进行“判决”或“测量”：给输入图像赋予一个离散标签、计算一个实值标量、或者在嵌入空间中判断两张人脸是否属于同一实体。
+
+不妨对比以下两个看似处理相同数据、实则数学性质截然相反的任务：
+
+- **任务一：分类判别**。面对一张手写数字图片，模型只需拟合条件判别分布 $P(Y = 8 \mid X = x)$。判别器不需要理解数字“8”在高维像素空间中的几何流形结构，它只要在特征空间中划定一条足以将“8”与“3”或“0”区分开来的局部决策面即可。
+- **任务二：生成建模**。系统面对完全相同的训练集，但任务变更为：在没有任何外部先验提示的情况下，要求模型源源不断地采样生成出一张张符合人类书写规律、笔画自然连续、形态各异但此前在物理世界中从未出现过的全新数字“8”。
+
+在任务二中，离散类别标签的存在与否已退居次席。学习的根本目标发生了质的改变：**模型的目标不再是学习某个给定输入下的后验响应，而是必须对整个高维输入空间自身的数据概率分布 $p_{\mathrm{data}}(x)$ 进行全域刻画。**
+
+从这一刻开始，损失函数的两端不再是单个模型的预测值与人工标注之间的残差，而是升维为**真实数据分布 $p_{\mathrm{data}}(x)$ 与模型参数化分布 $p_\theta(x)$ 两个高维测度之间的整体对齐**。
+
+本篇沿着“如何让模型参数化分布拟合真实数据分布”展开。如果能直接写出解析密度，极大似然是最短路径（7.1 节）；但高维感知数据往往聚集在低维流形上，直接写出解析密度极难兼顾表达力与计算可行性，我们因而引入低维连续隐变量，但这立刻导致边际似然积分不可算（7.2 节）；变分自编码器（VAE）通过变分推断构建证据下界（ELBO），并借助重参数化技巧在深度网络中打通端到端训练（7.3 节）；最后，我们在 7.4 节总结显式密度流派各自付出的代数代价，并引向全系列第八篇的隐式比较路线。
+
+## 显式密度估计：解析已知时的极大似然
+
+:::info[核心速览：高维显式负对数似然（Explicit NLL）]
+- **定义**：$L_{\mathrm{NLL}}(\theta) = -\frac{1}{N} \sum_{i=1}^N \log p_\theta(x_i)$，$x_i$ 是一整张图像或一整段文本，$p_\theta(x)$ 是模型给它的概率密度。与前几篇不同，这里没有标签，模型描述的是数据 $x$ 本身的分布。前提是 $p_\theta(x)$ 能直接求值，且在全空间严格归一化。
+- **最优解**：$p_\theta = p_{\mathrm{data}}$。最小化 NLL 等价于最小化 $D_{\mathrm{KL}}(p_{\mathrm{data}} \parallel p_\theta)$，即让模型分布尽量贴近真实数据分布。这与第二篇的交叉熵在数学上同源，区别在于建模对象从“给定输入的标签分布”换成了“数据自身的联合分布”。
+- **似然流派的正面落地**：自回归模型（PixelCNN、自回归 Transformer）利用链式法则将联合密度拆解为条件概率连乘；标准化流模型（RealNVP）利用多元换元定理通过可逆双射网络精确计算密度。
+- **核心代价**：自回归模型推理采样吞吐极低（必须逐元素串行生成）；标准化流要求网络严格双射且雅可比行列式易算，严重束缚网络特征提取的架构自由度。若数据引入连续隐变量，则无法直接套用该路线。
+:::
+
+若希望参数化的模型分布 $p_\theta(x)$ 能够忠实拟合真实数据分布 $p_{\mathrm{data}}(x)$，最自然的统计学准则是极小化两分布之间的 Kullback-Leibler 散度：
+
+$$
+\arg\min_\theta D_{\mathrm{KL}}\big(p_{\mathrm{data}}(x) \parallel p_\theta(x)\big) = \arg\min_\theta \int p_{\mathrm{data}}(x) \log \frac{p_{\mathrm{data}}(x)}{p_\theta(x)} \, \mathrm{d}x
+$$
+
+将对数商展开为减法，并略去与参数 $\theta$ 无关的真实数据固有信息熵项 $\int p_{\mathrm{data}}(x) \log p_{\mathrm{data}}(x) \, \mathrm{d}x$，上述极小化问题等价于**极大化数据在模型分布下的期望对数似然**：
+
+$$
+\theta^\star = \arg\max_\theta \mathbb{E}_{x \sim p_{\mathrm{data}}}\left[ \log p_\theta(x) \right]
+$$
+
+在有限训练样本 $\{x_1, x_2, \dots, x_N\}$ 下，经验风险最小化表述为负对数似然损失（Negative Log-Likelihood, NLL）：
+
+$$
+L_{\mathrm{NLL}}(\theta) = -\frac{1}{N} \sum_{i=1}^N \log p_\theta(x_i)
+$$
+
+该公式在形式上与第一篇推导的高斯负对数似然一致，但作用对象的层级完全不同：第一篇中的似然建立在条件分布 $p(y \mid x)$ 之上，建模的是输入 $x$ 驱动下的标量扰动；而此处的似然直接作用在原始观测变量 $x$ 自身之上，承载的是整个高维数据空间的联合概率密度。
+
+如果高维分布的解析密度函数 $p_\theta(x)$ 能够被显式且易于计算地写出，直接优化负对数似然便是最干净、数学性质最完备的理论路径。在深度学习中，有两大经典流派成功走通了这条显式直接计算的路线：
+
+1. **自回归模型（Autoregressive Models）**：如 PixelCNN、WaveNet 以及现代语言模型 Transformer。利用概率论全概率公式的链式法则，将高维联合密度因式分解为一维条件概率的级联连乘：
+   $$
+   p_\theta(x) = \prod_{i=1}^D p_\theta(x_i \mid x_{<i})
+   $$
+   每一项 $p_\theta(x_i \mid x_{<i})$ 都是一个低维甚至离散的简单分布，整个序列的对数似然可以精确拆解为各个时间步交叉熵之和。在训练阶段，借助 teacher forcing 可以完全并行计算所有时间步的对数似然；但其核心代价落在推理阶段——生成时受限于时序自回归因果依赖，必须逐像素或逐 token 串行采样，高分辨率数据下的采样吞吐极低。
+2. **标准化流模型（Normalizing Flows）**：如 RealNVP、Glow。利用连续型随机变量的多元变量代换定理，将简单的基础分布（如各向同性高斯分布 $z \sim p_Z(z)$）通过一系列处处可逆的双射函数复合变换 $x = f_\theta(z)$ 映射为复杂的高维数据分布。根据换元定理，其精确对数似然为：
+   $$
+   \log p_X(x) = \log p_Z\big(f_\theta^{-1}(x)\big) + \log \left| \det \frac{\partial f_\theta^{-1}(x)}{\partial x} \right|
+   $$
+   它同时具备精确似然计算与单步并行采样的优点；但其核心代价落在网络架构设计上——映射函数 $f_\theta$ 必须处处严格可逆，且其变换雅可比矩阵的行列式必须具备特殊结构（如对角或三角矩阵）以支持多项式时间求解，这严重束缚了深度神经网络提取特征的拓扑自由度。
+
+## 引入隐变量：动机与边缘积分的困难
+
+自回归模型用串行生成的代价换取了显式密度，标准化流模型用可逆变换的架构约束换取了显式密度。如果不希望施加这些结构约束，而是允许生成器使用任意自由的深度神经网络（例如多层卷积或全连接网络），我们能否直接为高维连续感知数据写出一个显式概率密度解析式 $p_\theta(x)$？
+
+答案是否定的。在分辨率为 $256 \times 256$ 的彩色图像中，像素维度高达 $D = 3 \times 256 \times 256 \approx 1.9 \times 10^5$。在高维空间中，自然图像并非均匀散布在整个 $\mathbb{R}^D$ 空间，而是高度蜷缩在一个极低维的非线性流形（Manifold）上。如果直接用未归一化的深度网络能量函数输出标量打分，归一化配分常数 $\int \exp(-E_\theta(x)) \, \mathrm{d}x$ 是一个无法计算的二十万维积分；如果要设计能自动归一化的连续函数族，又难以刻画如此剧烈的流形扭曲与复杂的多模态结构。
+
+为了化解直接建模的困境，统计物理与机器学习引入了**连续隐变量**（Latent Variable, $z$）的建模范式：假设复杂高维观测数据 $x$，是由某个处于低维连续流形空间中的无约束隐变量 $z \in \mathbb{R}^d$（$d \ll D$）经由深层非线性生成网络映射而成的。
+
+```mermaid
+flowchart LR
+    Z["低维隐空间<br/>z ~ N(0, I)<br/>低维致密流形"] --> G["深层生成网络 g_θ(z)"]
+    G --> X["高维观测空间<br/>x ~ p_θ(x∣z)<br/>复杂高维图像"]
+```
+
+在此假设下，我们先给低维隐变量指定一个极其简单的无参数先验分布 $p(z)$，通常取各向同性标准高斯分布 $\mathcal{N}(0, \mathbf{I})$；生成器网络则负责参数化条件生成分布 $p_\theta(x \mid z)$，例如以网络输出作为均值的高斯分布 $\mathcal{N}(x; g_\theta(z), \sigma^2 \mathbf{I})$。
+
+引入隐变量之后，高维观测的边际概率分布必须通过对所有可能的隐空间构型进行全域积分（Marginalization）来定义：
+
+$$
+p_\theta(x) = \int p_\theta(x \mid z) \, p(z) \, \mathrm{d}z
+$$
+
+这里需要强调一次关键的方法论交换：**引入隐变量并不是为了让概率密度计算变得更容易，恰恰相反，它让密度计算变得更难了；我们用“边际概率密度从解析式退化为高维积分”的代数代价，换取了“允许生成器使用任意深度非线性网络参数化条件分布”的建模表达力。**
+
+而这一代数代价是极其沉重的。由于深层神经网络 $g_\theta(z)$ 的高度非线性，积分 $\int p_\theta(x \mid z) p(z) \, \mathrm{d}z$ 在数学上无法求出解析解。如果尝试用蒙特卡洛采样来做数值估计，在隐空间维度哪怕只有几十维时，对于给定的图像 $x$，绝大部分随机采出的 $z$ 生成该样本的概率都几乎为零，采样估计的方差极大。同时，后验分布 $p_\theta(z \mid x) = \frac{p_\theta(x \mid z) p(z)}{p_\theta(x)}$ 的分母包含同样的难解边际似然，无法直接计算。
+
+这使得真实的边际似然 $p_\theta(x)$ 陷入了所谓的**难解状态**（Intractable）。我们既无法直接写出 NLL 损失，也无法计算其对生成器参数 $\theta$ 的精确梯度。
+
+## VAE 与证据下界（ELBO）：从变分推断到可微实现
+
+:::info[核心速览：变分自编码器损失（VAE ELBO 代理目标）]
+- **定义**：$L_{\mathrm{VAE}}(\theta, \phi; x) = -\mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)] + D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$。编码器 $q_\phi(z \mid x)$ 把图像 $x$ 编码为低维隐变量 $z$ 上的高斯分布，解码器 $p_\theta(x \mid z)$ 从 $z$ 还原图像，先验 $p(z) = \mathcal{N}(0, \mathbf{I})$。第一项是重构误差；第二项衡量编码分布偏离先验的程度。
+- **最优解与紧性**：此损失对应 $-\mathrm{ELBO}$。真实似然满足恒等式 $\log p_\theta(x) = \mathrm{ELBO}(\theta, \phi; x) + D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p_\theta(z \mid x))$。对编码器参数 $\phi$ 的优化在最小化后验逼近误差、收紧下界；对解码器参数 $\theta$ 的优化在抬高下界。当且仅当变分分布与真实后验重合（$q_\phi = p_\theta(z \mid x)$）时，下界取得等号，ELBO 精确等于真实对数似然。
+- **为什么这样设计**：隐变量边际似然积分无法计算，ELBO 将其转化为一个由编码器、解码器和解析先验构成的可计算下界。重构项驱动编码器保留样本信息；先验正则项（KL 项）强制各样本编码分布向中心靠拢并适度重叠，消除隐空间未定义的“空洞死区”，使从先验中随机采样能够解码出合法样本。
+- **采样可微机制**：期望对依赖参数 $\phi$ 的变分分布求取，直接采样不可导。重参数化技巧通过 $z = \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}$（$\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$）将随机性剥离为独立外生噪声，使梯度顺利反传至编码器。
+- **核心局限**：高斯假设下的重构项等价于 MSE，倾向于在多种可能合理输出之间取条件均值，生成样本偏平滑；强解码器可能引发后验塌缩（KL 项趋于零）；且高斯变分族往往无法完全贴合复杂的真实后验流形，导致下界间隙（gap）无法完全闭合。
+:::
+
+为了在边际似然不可算的情况下继续实现对参数的梯度更新，变分自编码器（Variational Autoencoder, VAE, Kingma & Welling, 2013）引入了**变分推断**（Variational Inference）的思想：既然真实的后验分布 $p_\theta(z \mid x)$ 无法解析计算，我们便引入一个可学习的参数化分布族 $q_\phi(z \mid x)$（编码器网络），主动去逼近真实的后验分布。
+
+### 证据下界（ELBO）的推导与紧性分析
+
+推导的核心代数目标是：**在不可算的真实对数似然 $\log p_\theta(x)$ 中，显式分离出一个衡量变分逼近误差的非负项，从而剥离出一个完全由已知网络和先验构成的可计算下界。**
+
+由于变分概率密度在全空间积分恒等于 1（即 $\int q_\phi(z \mid x) \, \mathrm{d}z = 1$），常数 $\log p_\theta(x)$ 可以写为变分分布下的期望积分：
+
+$$
+\log p_\theta(x) = \int q_\phi(z \mid x) \log p_\theta(x) \, \mathrm{d}z
+$$
+
+利用条件概率公式 $p_\theta(x) = \frac{p_\theta(x, z)}{p_\theta(z \mid x)}$ 展开，并在对数内部乘以并除以变分密度 $q_\phi(z \mid x)$：
+
+$$
+\begin{aligned}
+\log p_\theta(x) &= \int q_\phi(z \mid x) \log \left( \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \cdot \frac{q_\phi(z \mid x)}{p_\theta(z \mid x)} \right) \, \mathrm{d}z \\
+&= \int q_\phi(z \mid x) \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \, \mathrm{d}z + \int q_\phi(z \mid x) \log \frac{q_\phi(z \mid x)}{p_\theta(z \mid x)} \, \mathrm{d}z
+\end{aligned}
+$$
+
+审视等式右侧的第二项：根据相对熵的定义，它精确对应变分后验 $q_\phi(z \mid x)$ 与真实后验 $p_\theta(z \mid x)$ 之间的 KL 散度。我们将第一项命名为**证据下界**（Evidence Lower Bound, ELBO）：
+
+$$
+\mathrm{ELBO}(\theta, \phi; x) \triangleq \int q_\phi(z \mid x) \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \, \mathrm{d}z = \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \right]
+$$
+
+至此，样本的真实对数边际似然获得了严格的恒等分解：
+
+$$
+\log p_\theta(x) = \mathrm{ELBO}(\theta, \phi; x) + D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p_\theta(z \mid x)\big)
+$$
+
+由于 KL 散度恒非负（$D_{\mathrm{KL}} \ge 0$），我们立刻得到该理论的核心不等式：
+
+$$
+\log p_\theta(x) \ge \mathrm{ELBO}(\theta, \phi; x)
+$$
+
+![ELBO 与对数似然的关系：蓝色区段是每次前向都能算出的 $\mathrm{ELBO}(\theta,\phi;x)$，橙色区段是它与 $\log p_\theta(x)$ 之间恒非负的 $D_{\mathrm{KL}}$ 间隙。优化 $\phi$ 只能把蓝条往上顶、压薄橙区；优化 $\theta$ 才会把上下两边一起抬高](/img/dl_img/loss-functions/elbo-kl-gap.png)
+
+图中蓝条是每次前向都能算出来的 $\mathrm{ELBO}$，橙色区段是它与真实对数似然之间的那段距离 $D_{\mathrm{KL}}$。上边界 $\log p_\theta(x)$ 对编码器参数 $\phi$ 而言是固定的，所以优化 $\phi$ 只能把蓝条往上顶、把橙区压薄；优化解码器 $\theta$ 则是在把上下两边一起抬高。
+
+这里回答一个关键的 know-why 问题：**为什么极大化 ELBO 能够有效指导模型训练？**
+
+恒等分解展示了编码器 $\phi$ 与解码器 $\theta$ 在优化过程中的清晰分工：
+
+- 当我们固定模型参数 $\theta$，仅优化变分参数 $\phi$ 时，由于左侧 $\log p_\theta(x)$ 与 $\phi$ 无关，**极大化 $\mathrm{ELBO}$ 严格等价于极小化变分后验与真实后验之间的 KL 散度**。这驱动编码器 $q_\phi(z \mid x)$ 越来越逼近真实后验 $p_\theta(z \mid x)$，从而收紧（tighten）下界；当且仅当 $q_\phi(z \mid x) = p_\theta(z \mid x)$ 时，KL 散度归零，下界取得等号。
+- 当我们更新解码器参数 $\theta$ 时，网络在抬高整个下界本身，从而间接推高真实的数据边际对数似然 $\log p_\theta(x)$。
+
+双网络交替或联合优化，使得原本不可计算的似然优化问题，转变为下界收紧与整体抬高的协同动力学。
+
+### 目标分解：重构误差与先验正则化
+
+虽然定义了 ELBO，但其定义式中依然含有联合分布 $p_\theta(x, z)$。为了将该下界转写为易于在深度神经网络中执行的确定性形式，利用联合概率展开式 $p_\theta(x, z) = p_\theta(x \mid z) p(z)$，对 $\mathrm{ELBO}$ 内部进行进一步代数解耦：
+
+$$
+\begin{aligned}
+\mathrm{ELBO}(\theta, \phi; x) &= \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p_\theta(x \mid z) p(z)}{q_\phi(z \mid x)} \right] \\
+&= \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] + \mathbb{E}_{z \sim q_\phi(z \mid x)}\left[ \log \frac{p(z)}{q_\phi(z \mid x)} \right] \\
+&= \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] - D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big)
+\end{aligned}
+$$
+
+将极大化下界取负号作为最小化损失函数，变分自编码器的理论训练目标呈现为双项结构：
+
+$$
+L_{\mathrm{VAE}}(\theta, \phi; x) = -\mathrm{ELBO}(\theta, \phi; x) = \underbrace{-\mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big]}_{\text{重构项（Reconstruction Loss）}} + \underbrace{D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big)}_{\text{先验正则项（Prior Regularization）}}
+$$
+
+这两项中的所有组成部分均具备可操作的计算定义：
+
+1. **重构项（Reconstruction Term）**：$-\mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)]$ 衡量了信息由编码器压缩至隐空间后、再经由解码器还原至可见像素空间的保真度。若假设生成网络在像素上的条件发射概率为等方差高斯分布 $\mathcal{N}(x; g_\theta(z), \sigma^2 \mathbf{I})$，由第一篇推导可知，此项正比于均方误差（MSE）：$\frac{1}{2\sigma^2} \|x - g_\theta(z)\|_2^2$。它驱动编码器竭力保留输入样本的关键信息，以供解码器准确重建。
+2. **先验正则项（Prior Regularization Term）**：$D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$ 约束每个样本的后验分布不要偏离先验太远。若没有该项约束，编码器会将不同样本映射到隐空间中彼此孤立的极小局部区域（方差趋向于零的尖峰），隐空间中将充斥大量未经定义的“空洞”。在测试阶段直接从先验分布 $p(z) = \mathcal{N}(0, \mathbf{I})$ 随机采样潜变量时，采样点几乎全落在未被训练样本覆盖的空洞之中，解码器只能生成无意义的混乱噪斑。先验正则项将各个样本的高斯后验椭球拉向原点并促使它们相互平滑重叠，将离散的样本表征整合成一个处处致密、连续可采样的概率流形。
+
+需要澄清的是：在推导中，这两项的权重系数由概率模型直接决定，并非工程师凭空拼凑。但在具体工程实践中，为了平衡重建质量与流形平滑度，研究者常引入外生超参数 $\beta$（如 $\beta$-VAE），通过调节先验正则项的权重来控制隐变量表征的解耦程度，或采用退火策略缓解早期的后验塌缩现象。
+
+### 梯度反向传播：重参数化技巧（Reparameterization）
+
+写出理论损失 $L_{\mathrm{VAE}}$ 之后，我们立刻面临一个实现上的核心障碍：**重构项的期望是对依赖参数 $\phi$ 的变分分布 $z \sim q_\phi(z \mid x)$ 取的**。
+
+当我们尝试对编码器参数 $\phi$ 计算梯度时，损失呈现为如下形式：
+
+$$
+\nabla_\phi \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big]
+$$
+
+在计算图中，$z$ 是从分布 $q_\phi$ 中随机采样出来的离散节点。由于采样操作本身不具备确定性的解析导数，梯度算子无法直接穿透期望算子。如果使用强化学习中通用的得分函数估计（Score Function Estimator / REINFORCE），其经验采样梯度的方差极大，在深层神经网络中训练极易发散。
+
+Kingma 和 Welling 为此提出了**重参数化技巧**（Reparameterization Trick）：**将不可导的随机采样操作从计算图的参数主干上剥离出去，转化为无参数的独立随机噪声与确定性网络输出之间的连续代数运算。**
+
+通常我们假设变分后验为对角协方差高斯分布：$q_\phi(z \mid x) = \mathcal{N}\big(z; \boldsymbol{\mu}_\phi(x), \operatorname{diag}(\boldsymbol{\sigma}_\phi^2(x))\big)$。编码器网络前向预测均值向量 $\boldsymbol{\mu}_\phi(x)$ 与对数方差向量 $\log \boldsymbol{\sigma}_\phi^2(x)$。算法从无参数的标准正态分布中抽取外生随机噪声：
+
+$$
+\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
+$$
+
+随后利用尺度-位置变换将潜变量 $z$ 写为确定性函数：
+
+$$
+z = g_\phi(x, \boldsymbol{\epsilon}) \triangleq \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}
+$$
+
+式中 $\odot$ 代表逐元素向量相乘。在此代换下，原本对参数化分布的积分，被等价转化为对外生独立分布 $\mathcal{N}(0, \mathbf{I})$ 的积分：
+
+$$
+\mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] = \mathbb{E}_{\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\Big[ \log p_\theta\big(x \mid \boldsymbol{\mu}_\phi(x) + \boldsymbol{\sigma}_\phi(x) \odot \boldsymbol{\epsilon}\big) \Big]
+$$
+
+```mermaid
+flowchart TB
+    subgraph S1["原始不可导采样图"]
+        direction LR
+        a1["输入 x"] --> a2["编码器<br/>q_φ(z∣x)"]
+        a2 --> a3["采样"]
+        a3 -->|"梯度在此阻断"| a4["隐变量 z"]
+        a4 --> a5["解码器<br/>p_θ(x∣z)"]
+    end
+    subgraph S2["重参数化后的可导计算图"]
+        direction LR
+        b1["输入 x"] --> b2["μ_φ(x)"]
+        b1 --> b3["σ_φ(x)"]
+        b4["外生噪声<br/>ε ~ N(0, I)"] --> b5["z = μ + σ⊙ε"]
+        b2 --> b5
+        b3 --> b5
+        b5 --> b6["解码器<br/>p_θ(x∣z)"]
+        b6 -.->|"梯度可反传"| b1
+    end
+    S1 ~~~ S2
+```
+
+此时期望是对与参数 $\phi$ 无关的固定外生分布取的，梯度算子 $\nabla_\phi$ 可以穿透期望积分：
+
+$$
+\nabla_\phi \mathbb{E}_{z \sim q_\phi(z \mid x)}\big[ \log p_\theta(x \mid z) \big] = \mathbb{E}_{\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})}\left[ \nabla_z \log p_\theta(x \mid z) \cdot \nabla_\phi g_\phi(x, \boldsymbol{\epsilon}) \right]
+$$
+
+在单次前向传播中，我们只需采样一个 $\boldsymbol{\epsilon}$ 即可构造梯度的无偏蒙特卡洛估计，且其方差极小。
+
+需要补充的是，第二项先验正则项 $D_{\mathrm{KL}}(q_\phi(z \mid x) \parallel p(z))$ 由于两个分布均为高斯分布，存在精确的闭式解析解，并不依赖重参数化采样即可完成梯度反传（推导参见附录 7.A）。重参数化技巧所打通的，是包含采样节点的重构项通往编码器参数 $\phi$ 的端到端梯度链条。
+
+## 本章总结：显式密度的局限与隐式建模的引出
+
+至此，我们可以清晰梳理出生成建模在显式密度范式下的完整图景。三大流派均在“逼近真实数据分布 $p_{\mathrm{data}}(x)$”的大旗下探索，但为了应对高维空间中的概率归一化与积分困难，各自作出了不同的代数妥协：
+
+| 显式生成流派 | 代表模型 | 似然计算机制 |
+| :--- | :--- | :--- |
+| **自回归模型**（Autoregressive） | PixelCNN, WaveNet, 现代自回归 LLM | 链式法则因式分解：$p_\theta(x) = \prod_{i=1}^D p_\theta(x_i \mid x_{<i})$ |
+| **标准化流模型**（Normalizing Flows） | RealNVP, Glow | 多元换元定理：$\log p_X(x) = \log p_Z(f^{-1}(x)) + \log \lvert \det J \rvert$ |
+| **变分自编码器**（VAE / ELBO） | VAE, VQ-VAE, $\beta$-VAE | 变分推断代理下界：$\log p_\theta(x) \ge \mathrm{ELBO}(\theta, \phi; x)$ |
+
+从代数形式上看，三者各自给出了精确解析解或可导下界，但落地到工程实现与感知质量时，各自的代数妥协迅速演化成了难以逾越的结构瓶颈：
+
+- **自回归模型的代价在采样吞吐。** 训练端可以借助 Teacher Forcing 充分利用因果掩码做整序列并行，但在推理生成阶段，每生成一个新 token 或像素都必须等待上一位置的输出。这种严苛的时序因果依赖直接抹杀了并行采样的可能；此外，推理步数累积还会引入暴露偏差（Exposure Bias），长程拓扑一致性的维持开销极高。
+- **标准化流模型的代价在网络容量。** 换元定理要求逆映射 $f^{-1}$ 存在且雅可比行列式易算，这迫使网络必须由 Coupling Layer 等双射积木严格拼装而成。深度网络原本赖以提取表征的自由非线性特征变换在此处被套上了沉重的代数枷锁，导致模型往往参数量庞大，但在复杂高维表征上的拟合能力依然捉襟见肘。
+- **变分自编码器的代价在下界松弛与后验近似。** 真实边际似然不可算，网络只能退而求其次优化 ELBO；但预设的变分高斯族往往无法贴合真实复杂后验流形，留下了无法消解的近似间隙。反映在输出质量上，高斯假设下的 MSE 重构损失倾向于输出条件均值，导致生成样本普遍发虚、模糊；如果解码器容量过强，模型甚至会绕过隐变量直接依赖自回归上下文，引发后验塌缩（Posterior Collapse）。
+
+审视这一格局，我们能看到显式密度路线在连续感知数据（如高清图像与音频）上所遭遇的共同瓶颈：**为了让损失函数能够显式计算出概率数值或其下界，模型要么在生成速度上妥协，要么在网络结构自由度上妥协，要么在密度逼近的精确度上妥协。**
+
+同时，这也引发了一个更为深刻的方法论追问：在许多实际的生成任务中，系统的最终诉求仅仅是**能够采样出逼真、自然且多样的高质量新样本**；我们真的必须在训练过程中显式计算出这个样本对应的概率密度值 $\log p_\theta(x)$ 吗？
+
+如果一个生成系统**完全放弃写出概率密度的解析公式**，仅仅保留一个能够将低维高斯噪声映射为高维样本的确定性前向生成网络 $G_\theta(z)$：在连似然及其下界都无法写出、传统极大似然准则彻底失效的极端条件下，损失函数该如何衡量生成样本分布与真实数据分布之间的宏观差异？
+
+这便将全系列推进到了**第八篇（无显式似然时的分布比较）**——在那里，利用对抗判别器在对偶空间中动态逼近 Wasserstein 距离的 WGAN，以及完全跳过概率归一化、直接学习密度对数梯度的得分匹配（Score Matching / 扩散模型），将彻底跳出显式密度的框架，建立全新的无似然分布比较范式。
+
+---
+
+## 附录 7.A：高斯变分后验与标准高斯先验的 KL 散度闭式推导
+
+在标准 VAE 中，先验分布设定为 $d$ 维各向同性标准正态分布：
+
+$$
+p(z) = \mathcal{N}(0, \mathbf{I}) = \frac{1}{(2\pi)^{d/2}} \exp\left( -\frac{1}{2} z^\top z \right)
+$$
+
+编码器参数化的变分后验设定为具有对角协方差阵的高斯分布：
+
+$$
+q_\phi(z \mid x) = \mathcal{N}\big(\boldsymbol{\mu}, \operatorname{diag}(\boldsymbol{\sigma}^2)\big) = \frac{1}{(2\pi)^{d/2} \prod_{j=1}^d \sigma_j} \exp\left( -\frac{1}{2} \sum_{j=1}^d \frac{(z_j - \mu_j)^2}{\sigma_j^2} \right)
+$$
+
+其中简记 $\boldsymbol{\mu} = \boldsymbol{\mu}_\phi(x)$，$\boldsymbol{\sigma} = \boldsymbol{\sigma}_\phi(x)$。根据相对熵的定义：
+
+$$
+D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big) = \int q_\phi(z \mid x) \log \frac{q_\phi(z \mid x)}{p(z)} \, \mathrm{d}z = \mathbb{E}_{q}\big[ \log q_\phi(z \mid x) \big] - \mathbb{E}_{q}\big[ \log p(z) \big]
+$$
+
+由于两个高斯分布的所有维度相互独立，高维积分可以分解为 $d$ 个一维积分之和。分别计算两个期望项：
+
+- 第一项：变分分布的负微分熵
+
+    $$
+    \log q_\phi(z \mid x) = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{1}{2}\sum_{j=1}^d \frac{(z_j - \mu_j)^2}{\sigma_j^2}
+    $$
+
+  对该式求在 $z \sim q_\phi(z \mid x)$ 下的期望。由于 $\mathbb{E}_q[(z_j - \mu_j)^2] = \sigma_j^2$，最后一项展开求期望后精确等于 $\frac{1}{2}\sum_{j=1}^d 1 = \frac{d}{2}$：
+
+    $$
+    \mathbb{E}_{q}\big[ \log q_\phi(z \mid x) \big] = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{d}{2}
+    $$
+
+- 第二项：先验对数密度的期望
+
+    $$
+    \log p(z) = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d z_j^2
+    $$
+
+  由方差定义可知 $\mathbb{E}_q[z_j^2] = \mu_j^2 + \sigma_j^2$，代入求期望得：
+
+    $$
+    \mathbb{E}_{q}\big[ \log p(z) \big] = -\frac{d}{2}\log(2\pi) - \frac{1}{2}\sum_{j=1}^d (\mu_j^2 + \sigma_j^2)
+    $$
+
+将两部分期望相减，常数项 $-\frac{d}{2}\log(2\pi)$ 精确相消：
+
+$$
+    \begin{aligned}
+    D_{\mathrm{KL}}\big(q_\phi(z \mid x) \parallel p(z)\big) &= -\frac{1}{2}\sum_{j=1}^d \log \sigma_j^2 - \frac{d}{2} + \frac{1}{2}\sum_{j=1}^d (\mu_j^2 + \sigma_j^2) \\
+    &= -\frac{1}{2} \sum_{j=1}^d \left( 1 + \log \sigma_j^2 - \mu_j^2 - \sigma_j^2 \right)
+    \end{aligned}
+$$
+
+在深度学习框架中，为保证数值稳定性，编码器通常直接输出对数方差向量 $s_j = \log \sigma_j^2$，此时 $\sigma_j^2 = \exp(s_j)$。该解析项可直接向量化计算并获得精确梯度，无需进行任何数值采样。

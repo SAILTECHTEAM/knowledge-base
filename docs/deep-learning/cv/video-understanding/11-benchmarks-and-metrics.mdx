@@ -1,0 +1,122 @@
+---
+sidebar_position: 12
+title: "Benchmark Datasets and Evaluation Metrics"
+description: "Reference for core video understanding task definitions (classification, temporal localization, spatiotemporal detection), common datasets, and evaluation metrics."
+---
+
+# Benchmark Datasets and Evaluation Metrics
+
+## 1. Task Definitions
+
+| Name | Input & Output | Annotation & Evaluation |
+|---|---|---|
+| Video Classification | Takes a trimmed short clip as input and outputs a single action label for the entire video. | Uses video-level category labels; evaluated with Top-1 accuracy and Top-5 accuracy. |
+| Temporal Localization | Takes an untrimmed long video as input and outputs the class, start time, and end time of each action instance. | Uses temporal boundary annotations; evaluated with mAP across tIoU thresholds. |
+| Spatiotemporal Detection | Takes a continuous video stream as input and outputs bounding boxes and action labels for every person in each frame. | Uses frame-level bounding boxes plus action labels; evaluated with frame-mAP and video-mAP. |
+
+- Video classification outputs a single class ID without person locations or start/end timestamps.
+- Temporal localization outputs time intervals with class labels, without per-frame bounding boxes.
+- Spatiotemporal detection outputs bounding boxes with class labels, capturing both spatial position and action semantics.
+
+## 2. Classic Classification and Temporal Localization Datasets
+
+| Name | Annotation Format | Primary Focus | Metrics | Scale |
+| ---------------------- | -------------------- | ----------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------- |
+| UCF101 | One video-level category label per clip. | Distinguishing common appearances and short-term motion. | Top-1 accuracy, Top-5 accuracy, and 3-split average. | ~13K videos across 101 action classes (e.g., punching bag, karate, running). |
+| HMDB51 | One video-level category label per clip. | Action recognition under cluttered backgrounds and small subjects. | Top-1 accuracy, 3-split average, and mean class accuracy. | ~7K videos across 51 action classes (e.g., kicking, hitting, fencing, running). |
+| Kinetics-400 | One video-level category label per clip. | Large-scale appearance learning and pretraining transfer. | Top-1 accuracy and Top-5 accuracy. | ~300K 10-second videos across 400 action classes (e.g., fighting, wrestling, sprinting, martial arts). |
+| Something-Something V2 | One video-level category label per clip. | Temporal reasoning over direction, order, and causality across frames. | Top-1 accuracy and Top-5 accuracy. | ~220K videos across 174 fine-grained hand-object interactions, including direction-reversed pairs such as pushing away vs. pulling closer. |
+| ActivityNet v1.3 | Start and end timestamps for each action instance. | Background suppression and boundary regression in long videos. | mAP@tIoU=0.5:0.95, mAP@0.5, mAP@0.75, AR@AN, and AUC. | ~20K untrimmed videos across 200 action classes, with multiple instances and heavy background per video. |
+| THUMOS14 | Start and end timestamps for each action instance. | Temporal localization of sports actions in long videos. | mAP@tIoU=0.3, 0.4, 0.5, 0.6, and 0.7. | 200 untrimmed validation videos and 213 untrimmed test videos across 20 sports classes (training also uses trimmed UCF101 clips). |
+| HACS | Start and end timestamps for each action instance. | Larger-scale temporal proposal generation and localization. | mAP@tIoU averaged across thresholds and AR@AN. | ~50K videos and ~140K action segments across 200 action classes. |
+
+- UCF101 is heavily dominated by static appearance; single-frame models score very high, yielding weak correlation with temporal modeling.
+- HMDB51 is smaller and noisier than UCF101, with smaller subjects and more cluttered backgrounds, yet classes remain largely separable via appearance and brief motion rather than true temporal reasoning.
+- Kinetics-400 scales appearance learning to an extreme; shuffling frame order has minor impact on many classes, making it a strong pretraining source rather than a pure test of temporal modeling.
+- Something-Something V2 blocks appearance shortcuts because reversing playback flips the label, so only models that explicitly capture frame order improve accuracy.
+- ActivityNet has heavy background ratio and inherently ambiguous boundaries, testing background suppression and regression stability more than action semantics.
+- THUMOS14 contains short, dense, repetitive sports clips with a small dataset size, making it prone to overfitting where gains often come from hyperparameter tuning rather than representation quality.
+- HACS compensates for ActivityNet's weaknesses with larger scale and harder negatives, so proposal quality better reflects real retrieval capability.
+
+## 3. Three Detection Datasets Used by YOWO-Family Models
+
+| Name | Annotation Format | Primary Focus | Metrics | Scale |
+|---|---|---|---|---|
+| JHMDB-21 | Frame-level bounding boxes evaluated over three fixed splits. | Spatial localization and fine-grained classification in trimmed single-person clips. | frame-mAP@IoU=0.5, video-mAP@IoU=0.2, 0.5, and 3-split average. | 928 short clips across 21 action classes; a subset of HMDB51 with one primary actor per clip. |
+| UCF101-24 | Annotations cover active action segments only; typically evaluated on split 1. | Single-frame detection and cross-frame tube linking in untrimmed videos. | frame-mAP@IoU=0.5, video-mAP@IoU=0.2, 0.5, 0.75, and AUC. | 3,207 videos across 24 sports classes; an untrimmed subset of UCF101 where multiple people may appear in a frame. |
+| AVA | Keyframes annotated at 1 Hz with 80 atomic actions (top 60 evaluated); multiple labels per person per timestamp. | Multi-person overlap, multi-label co-occurrence, and long-tail fine-grained classification. | frame-mAP@IoU=0.5 and per-class AP. | 430 15-minute movies (235 train, 64 val, 131 test). |
+
+- JHMDB-21 uses trimmed clips with centered single actors performing one action, so frame-mAP sits near the spatial detection ceiling; it serves primarily as an implementation sanity check.
+- UCF101-24 features slow, sparse actions against clean backgrounds; single-frame detection is easy, while keeping tubes unbroken is hard—the gap between frame-mAP and video-mAP directly exposes linking quality.
+- AVA's core difficulty is not tube linking, but simultaneous multi-person overlap, multi-label co-occurrence, and long-tail classes; YOWO-family models dropping to ~20% reflect insufficient contextual capacity.
+
+## 4. Newer Detection and Classification Datasets
+
+| Name | Annotation Format | Primary Focus | Metrics | Scale |
+|---|---|---|---|---|
+| AVA-Kinetics | Keyframe bounding boxes and multi-label atomic actions for each person. | Multi-person, multi-label generalization in open short-video domains. | frame-mAP@IoU=0.5 and per-class AP. | An order of magnitude larger than original AVA, sourced from Kinetics short clips. |
+| MultiSports | Frame-level bounding boxes with action labels linked into tubes. | Tube-level continuity under fast motion, multi-person contact, and occlusion. | frame-mAP@IoU=0.5 and multi-threshold video-mAP@IoU. | Basketball, soccer, volleyball, and gymnastics with tens of thousands of instances categorized into fine-grained tactical actions. |
+| Kinetics-710 | One video-level category label per clip. | Unified pretraining and classification benchmarking. | Top-1 accuracy and Top-5 accuracy. | Deduplicated union of Kinetics-400, 600, and 700 training splits (~650K videos, 710 classes). |
+| EPIC-KITCHENS-100 | Action segment timestamps paired with verb + noun labels. | Egocentric hand-object interaction, small objects, and long-tail verb-noun combinations. | verb Top-1, noun Top-1, action Top-1 accuracy, and mAP@tIoU. | ~100 hours of first-person kitchen video and ~90K verb-noun action segments. |
+| Ego4D | Sub-task annotations including action segments, moment queries, and social interactions. | Long-horizon understanding and prediction across diverse egocentric environments. | Top-1 accuracy, mAP@tIoU, and recall@k. | ~3,000 hours of wearable first-person video collected globally. |
+| FineAction | Start and end timestamps for each action instance. | Robustness of fine-grained temporal localization under fuzzy boundaries. | mAP@tIoU averaged across multiple thresholds. | 106 everyday action classes with ~100K instances. |
+
+- AVA-Kinetics replaces cinematic footage with open short videos containing camera shake, cuts, and diverse scenes, testing generalization beyond film grammar.
+- MultiSports exceeds UCF101-24 in both motion speed and crowd density, with routine occlusion and contact, testing tracking-grade tube continuity rather than frame classification.
+- Kinetics-710 adds no new videos—it deduplicates and merges three Kinetics training splits to unify training protocol rather than introduce a new capability axis.
+- EPIC-KITCHENS-100 combines hand occlusion, small objects, and combinatorial verb-noun explosion (a right verb with a wrong noun counts as wrong), forcing compositional generalization.
+- Ego4D's value lies in scale and distribution rather than single-benchmark accuracy; ~3,000 hours of egocentric data serves primarily as a testbed for foundation models.
+- FineAction exhibits lower boundary annotation consistency, making it a measure of localization robustness rather than exact frame-boundary precision.
+
+## 5. High-Intensity Action and Violence Datasets
+
+| Name | Annotation Format | Primary Focus | Metrics | Scale |
+| ------------- | --------------------------------------- | -------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
+| Hockey Fight | Binary clip-level label. | High-speed physical entanglement against a single rink background. | accuracy, precision, recall, and F1. | 1,000 ice-hockey clips (500 fight, 500 non-fight), each a few seconds long. |
+| RWF-2000 | Binary clip-level label. | Robust fight classification under real surveillance camera viewpoints. | accuracy and ROC-AUC. | 2,000 5-second real surveillance clips (50/50 split). |
+| Violent-Flows | Clip-level label indicating presence of crowd violence. | Group-level violence detection in dense crowds. | accuracy and mAP. | 246 real-world stadium and street crowd videos. |
+| XD-Violence | Video-level labels and weak frame-level labels, with both video and audio. | Multi-class violence retrieval, localization, and multimodal fusion in untrimmed long videos. | frame-level AP, frame-level ROC-AUC, and anomaly score curve. | 4,754 videos totaling 217 hours across 6 violence classes (e.g., fighting, shooting, car accidents, explosions). |
+| UCF-Crime | Video-level labels for training; frame-level anomaly score curve at test time. | Rare anomaly discovery and background suppression in long surveillance video. | frame-level ROC-AUC, frame-level AP, and FAR. | ~1,900 long surveillance videos totaling 128 hours across 13 anomaly classes (e.g., fighting, assault, robbery, arson). |
+
+- Hockey Fight contains only rink backgrounds and close-quarters grappling; perfect scores do not transfer to street or general surveillance viewpoints.
+- RWF-2000 consists entirely of real camera footage with low resolution, shake, and occlusion, serving as the most direct baseline for binary fight detection.
+- Violent-Flows often obscures individuals so motion energy resides at the crowd level, testing dense-crowd judgment rather than single-person fighting.
+- XD-Violence provides untrimmed video plus audio, testing multimodal fusion and long-video retrieval closer to production conditions than binary clip classification.
+- UCF-Crime is overwhelmingly normal background where fighting is only 1 of 13 anomaly types, testing rare-event discovery and false-alarm suppression rather than fight discrimination alone.
+
+## 6. Metric Definitions
+
+| Name | Definition | Interpretation | Where Used |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Top-1 accuracy | Fraction of videos where the highest-scoring predicted class matches the ground truth. | Reflects primary classification accuracy; low scores indicate weak appearance or temporal discrimination. Benchmarks: >95% on UCF101 (near saturation), >90% on Kinetics-400, >75% on Something-Something V2. | Primary metric on UCF101, HMDB51, Kinetics, and Something-Something V2. |
+| Top-5 accuracy | Fraction of videos where the ground-truth class appears in the top 5 predictions. | Reflects tolerance among visually similar classes; low scores indicate the ground truth misses the candidate set entirely. >97% on Kinetics is strong; typically supplementary. | Reported alongside Top-1 on Kinetics and Something-Something V2. |
+| mean class accuracy | Average of per-class accuracies, weighting large and small classes equally. | Exposes cases where strong head-class accuracy masks failure on rare classes; >80% on HMDB51 is strong. | Supplementary metric on imbalanced sets such as HMDB51. |
+| 3-split average | Arithmetic mean of accuracy measured across 3 fixed train/test splits. | Measures result stability rather than model capability; cross-paper comparisons must use identical splits. | Used on UCF101, HMDB51, and JHMDB-21 for stability. |
+| verb Top-1 accuracy | Fraction of segments where the top-1 predicted verb matches ground truth. | Measures action-semantic recognition; low scores indicate weak hand-motion temporal modeling. >70% on EPIC is strong. | EPIC-KITCHENS-100 verb evaluation. |
+| noun Top-1 accuracy | Fraction of segments where the top-1 predicted noun matches ground truth. | Measures manipulated-object recognition; low scores indicate small-object detection failure. >60% on EPIC is strong. | EPIC-KITCHENS-100 noun evaluation. |
+| action Top-1 accuracy | Fraction of segments where both top-1 predicted verb and noun match ground truth. | Measures compositional generalization; low scores indicate poor coverage of long-tail verb-noun pairs. >50% on EPIC is strong. | EPIC-KITCHENS-100 composite action evaluation. |
+| IoU | Overlap between predicted and ground-truth bounding boxes: $IoU = \frac{\|B_p \cap B_g\|}{\|B_p \cup B_g\|}$, where $B_p$ is predicted box and $B_g$ is ground-truth box. | Neutral geometric overlap defining the positive/negative matching threshold; higher thresholds require tighter localization. | Threshold basis for frame-mAP. |
+| tIoU | Overlap between predicted and ground-truth temporal intervals: $tIoU = \frac{\|I_p \cap I_g\|}{\|I_p \cup I_g\|}$, where $I_p$ is predicted interval and $I_g$ is ground-truth interval. | Neutral temporal overlap defining matching thresholds; ActivityNet averages from 0.5 to 0.95. | Threshold basis for temporal localization mAP. |
+| tube-IoU | Spatiotemporal overlap combining average bounding-box IoU on overlapping frames with temporal overlap. | Neutral threshold defining positive tube matches; UCF101-24 commonly reports at 0.5. | Threshold basis for video-mAP. |
+| AP | Average precision for a single class, equal to the area under its precision-recall curve. | Summarizes precision and recall jointly; low AP signals instability across confidence thresholds. | Building block for all mAP metrics. |
+| per-class AP | Individual AP reported separately for each class without averaging. | Identifies weak long-tail classes requiring more data or loss adjustment; rarely used alone for ranking. | Fine-grained reporting on AVA and AVA-Kinetics. |
+| mAP | Mean of AP across all classes (sum of class APs divided by class count). | Aggregate detection/localization score; absolute values are not directly comparable across datasets. | Primary ranking metric for detection and localization benchmarks. |
+| mAP@tIoU | mAP evaluated at a fixed tIoU threshold; 0.5:0.95 averages across 10 thresholds. | Reflects temporal boundary quality; low scores indicate weak background suppression or boundary regression. >35% on ActivityNet (avg) and >60% on THUMOS14 (0.5) are strong. | ActivityNet, THUMOS14, HACS, EPIC-KITCHENS-100, and FineAction. |
+| frame-mAP | Mean AP of per-frame bounding-box detections across all classes. | Reflects single-frame detection plus classification; >85% on JHMDB-21/UCF101-24 and >30% on AVA are strong (~20% for YOWO reflects real-time trade-offs). | JHMDB-21, UCF101-24, AVA, AVA-Kinetics, and MultiSports (commonly IoU=0.5). |
+| video-mAP | Mean AP of action tubes formed by linking frame-level detections across time. | Reflects cross-frame continuity; high frame-mAP with low video-mAP indicates broken linking. >50% at 0.5 on UCF101-24 is strong. | UCF101-24, JHMDB-21, and MultiSports (commonly tube-IoU=0.2, 0.5, 0.75). |
+| frame-level AP | Treats each frame as a retrieval sample and computes AP over anomalous frames. | Reflects ranking quality of anomalous frames; low scores mean false alarms bury true anomalies. >80% on XD-Violence is strong. | XD-Violence and UCF-Crime. |
+| accuracy | Fraction of clips classified correctly (correct predictions divided by total clips). | Overall binary classification rate; >90% on RWF-2000 is strong. | Hockey Fight, RWF-2000, and Violent-Flows. |
+| precision | Fraction of predicted positives that are truly positive: $TP / (TP + FP)$. | Measures false-alarm rate; low precision means normal clips are flagged as fights. Always read alongside recall. | Supplementary binary classification reporting (e.g., Hockey Fight). |
+| recall | Fraction of all true positives correctly retrieved: $TP / (TP + FN)$. | Measures missed-detection rate; low recall means fights are missed. Always read alongside precision. | Supplementary binary classification reporting (e.g., Hockey Fight). |
+| recall@k | Fraction of queries with a correct match in the top k retrieved items. | Measures top-of-list retrieval quality; low scores indicate poor text-video alignment. | Ego4D retrieval sub-tasks. |
+| AR@AN | Average recall given an average of AN proposals per video. | Measures the recall ceiling of proposals; low AR@AN caps downstream localization regardless of classifier strength. | Temporal proposal evaluation on ActivityNet and HACS. |
+| AUC | Area under the AR vs. proposal/tube count curve. | Summarizes recall across varying proposal counts; ignores false positives. | Proposal or tube evaluation on ActivityNet and UCF101-24. |
+| ROC-AUC | Area under the true positive rate vs. false positive rate curve across thresholds. | Threshold-independent ranking quality; >85% on UCF-Crime is strong. | RWF-2000, XD-Violence, and UCF-Crime. |
+| frame-level ROC-AUC | ROC-AUC computed over frame-wise anomaly scores sorted globally. | Pairs with frame-level AP (ranking vs. retrieval); low scores mean frame scores are unusable. | XD-Violence and UCF-Crime. |
+| FAR | False Alarm Rate: fraction of normal frames falsely flagged as anomalous ($FP / N_{\text{normal}}$). | Measures false-alarm cost; high FAR makes normal footage unusable. Always read alongside ROC-AUC. | False-alarm reporting on UCF-Crime. |
+| anomaly score curve | Output format recording a continuous anomaly score per frame over time. | An output representation rather than a scalar metric; evaluated via ROC-AUC and AP. High jitter complicates thresholding. | Test-time output format on XD-Violence and UCF-Crime. |
+| F1 | Harmonic mean of precision and recall: $F1 = \frac{2PR}{P+R}$, where $P$ is precision and $R$ is recall. | Balances false alarms and missed detections; useful for single-threshold comparison. | Supplementary binary classification metric. |
+
+- JHMDB-21 reports the average across three fixed splits; UCF101-24 typically uses split 1; AVA uses the official train, val, and test splits.
+- ActivityNet's primary metric is average mAP across tIoU 0.5 to 0.95; THUMOS14 typically reports mAP at tIoU=0.5.
+- UCF-Crime and XD-Violence require per-frame anomaly score predictions evaluated via frame-level ROC-AUC and frame-level AP.

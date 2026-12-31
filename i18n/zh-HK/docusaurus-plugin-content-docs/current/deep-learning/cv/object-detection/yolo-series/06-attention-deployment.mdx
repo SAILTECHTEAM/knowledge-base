@@ -40,7 +40,7 @@ v12 / v26 暫無配套 PDF 筆記。背景可參考 [YOLOv8](/files/cv/YOLOv8_No
 2. **顯存讀寫與非規整算子瓶頸（Memory-bound Bottleneck）**：
    標準注意力必須顯式實例化尺寸為 $n \times n$ 的稠密注意力權重矩陣（Attention Map），引發海量的非連續顯存讀寫（MAC）；此外，原生 Transformer 依賴按 Token 獨立計算均值與方差的 LayerNorm 歸一化層，在底層硬件執行時無法與卷積或 GEMM 算子執行張量融合（Operator Fusion），頻繁中斷計算流水線。
 
-雖然 Swin Transformer 等模型提出了基於固定窗口（Shifted Windows）的局部注意力，但其要求輸入特徵圖尺寸必須為窗口大小的整數倍。而 YOLO 在實際推理中廣泛採用**自適應動態矩形推理（Rectangular Inference，如 $672 \times 608$）**以減少圖像填充黑邊，固定窗口機制會強制引入圖像變形或破壞尺寸適配性。
+雖然 Swin Transformer 等模型提出了基於固定窗口（Shifted Windows）的局部注意力，但其要求輸入特徵圖尺寸必須為窗口大小的整數倍。而 YOLO 在實際推理中廣泛採用**自適應動態矩形推理（Rectangular Inference，如 $672 \times 608$）** 以減少圖像填充黑邊，固定窗口機制會強制引入圖像變形或破壞尺寸適配性。
 
 ### 區域自注意力（Area Attention, A2）
 
@@ -103,7 +103,7 @@ $$\mathcal{O}(\text{Area-Attn}) = l \times \left( 2 \left(\frac{n}{l}\right)^2 d
 
 ## YOLO-v26：邊緣優先導向的極簡主義重構
 
-如果説 YOLOv12 展現了算法在表徵上限維度的極致擴張，那麼由 Ultralytics 於 2026 年初發布的 **YOLO-v26** 則代表了工程在落地部署維度的極致收斂。YOLO-v26 確立了**" 邊緣優先（Edge-First）"**的設計哲學，致力於解決現代化檢測算法在端側 CPU、嵌入式芯片與邊緣加速器上的部署痛點。
+如果説 YOLOv12 展現了算法在表徵上限維度的極致擴張，那麼由 Ultralytics 於 2026 年初發布的 **YOLO-v26** 則代表了工程在落地部署維度的極致收斂。YOLO-v26 確立了 **" 邊緣優先（Edge-First）"** 的設計哲學，致力於解決現代化檢測算法在端側 CPU、嵌入式芯片與邊緣加速器上的部署痛點。
 
 ### 現代特性的部署間隙與 DFL 的主動剝離
 

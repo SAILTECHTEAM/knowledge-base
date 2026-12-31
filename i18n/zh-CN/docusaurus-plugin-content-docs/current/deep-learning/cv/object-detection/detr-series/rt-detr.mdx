@@ -8,7 +8,7 @@ description: "RT-DETR 如何通过高效混合编码器、IoU 感知查询选择
 
 在前面九篇的演进脉络中，DETR 体系的技术演变主要围绕一条**精度与训练收敛**的约束链展开：从解决全局密集注意力与多尺度计算开销（[Deformable DETR：稀疏采样与多尺度注意力](./deformable-detr)），到显式建立四维几何锚框以消除定位冷启动（[Conditional 与 DAB-DETR：查询空间化](./conditional-dab-detr)）；从去噪旁路抑制早期匹配震荡（[DN-DETR：查询去噪与早期匹配稳定化](./dn-detr)、[DINO：三处接口的联合设计](./dino)），再到训练期通过查询分组（[Group DETR：训练期查询分组](./group-detr)）与目标合成（[DEIM：密集匹配与匹配质量约束](./deim)）扩充正样本监督密度。
 
-然而，所有上述改进在优化目标上存在一个共同的潜台词：**用更少或固定的训练轮数，换取更高的检测精度（AP）**。当模型被推向工业落地场景时，评估准则发生了本质切换——系统的核心目标函数从“训练多少轮收敛”变成了**“在硬件给定的毫秒级延迟预算内，模型能输出多高的 AP”**。
+然而，所有上述改进在优化目标上存在一个共同的潜台词：**用更少或固定的训练轮数，换取更高的检测精度（AP）**。当模型被推向工业落地场景时，评估准则发生了本质切换——系统的核心目标函数从“训练多少轮收敛”变成了 **“在硬件给定的毫秒级延迟预算内，模型能输出多高的 AP”**。
 
 在实时目标检测（Real-Time Object Detection）领域，以 YOLO 体系为代表的卷积检测器长期占据主导地位。DETR 架构虽然在理论上具备“端到端集合预测、天然无需非极大值抑制（NMS）后处理”的结构优势，但在端到端推理速度上却长期处于严重劣势。
 
@@ -82,7 +82,7 @@ Variant $D_{S_5}$ 的测试结果构成了 RT-DETR 编码器设计的核心理�
 2. **高层特征承载概念实体：** 相比之下，最高层特征 $S_5$ 经过多次下采样，空间分辨率仅为 $20 \times 20 = 400$。此时每个 token 的感受野已覆盖全图大部分区域，表征的是高度抽象的实体语义概念。在这 400 个 token 之间执行自注意力，既能高效建模不同目标之间的全局共存关系与上下文约束，计算耗时又极低；
 3. **跨尺度传递依赖局部卷积更高效：** 跨尺度的语义补充（如高层语义指导浅层定位，浅层细节回传高层）在本质上属于空间局部的特征复用。采用硬件高度优化、访存连续且具备局部归纳偏置的卷积神经网络（如类似 PANet 的自顶向下与自底向上融合路径）来完成跨尺度融合，在硬件执行效率上远胜于注意力算子。
 
-基于此，RT-DETR 确立了**高效混合编码器（Hybrid Encoder）**的双模块架构：
+基于此，RT-DETR 确立了**高效混合编码器（Hybrid Encoder）** 的双模块架构：
 
 - **AIFI（Attention-based Intra-scale Feature Interaction）：** 仅对 $S_5$ 特征执行单层标准多头自注意力（MHSA），输入输出维度保持一致；
 - **CCFM（CNN-based Cross-scale Feature-fusion Module）：** 以卷积为基本单元，结合重参数化卷积块（RepBlock）和跳跃连接，完成 $\{S_3, S_4, F_5\}$ 之间的多尺度双向融合（详细张量流转推导见附录 A）。
@@ -326,4 +326,4 @@ $$
 
 ---
 
-至此，从最初难以收敛的 DETR 开始的整条演进线索在本篇完成收束：从二分图匹配与集合损失（[DETR 架构与前向传播](./detr-v1-architecture-forward-pass)、[二分图匹配与集合损失](./detr-v1-bipartite-matching-set-loss)），经稀疏注意力与查询空间化（[Deformable DETR](./deformable-detr)、[Conditional 与 DAB-DETR](./conditional-dab-detr)）、稳定匹配与去噪训练（[DN-DETR](./dn-detr)、[DINO](./dino)、[Group DETR](./group-detr)），到表征精修与密集监督（[D-FINE](./d-fine)、[DEIM](./deim)），再到 RT-DETR 围绕硬件特性重新分配计算预算，端到端检测完成了从难以训练的慢启动到工业级实时部署的跨越。作为对照，卷积检测器家族的平行演进可参见 [YOLO 演进](/docs/deep-learning/cv/object-detection/yolo-series) 系列；完整脉络可回溯至[系列总览](.)。
+至此，从最初难以收敛的 DETR 开始的整条演进线索在本篇完成收束：从二分图匹配与集合损失（[DETR 架构与前向传播](./detr-v1-architecture-forward-pass)、[二分图匹配与集合损失](./detr-v1-bipartite-matching-set-loss)），经稀疏注意力与查询空间化（[Deformable DETR](./deformable-detr)、[Conditional 与 DAB-DETR](./conditional-dab-detr)）、稳定匹配与去噪训练（[DN-DETR](./dn-detr)、[DINO](./dino)、[Group DETR](./group-detr)），到表征精修与密集监督（[D-FINE](./d-fine)、[DEIM](./deim)），再到 RT-DETR 围绕硬件特性重新分配计算预算，端到端检测完成了从难以训练的慢启动到工业级实时部署的跨越。作为对照，卷积检测器家族的平行演进可参见 [YOLO 演进](../yolo-series) 系列；完整脉络可回溯至[系列总览](.)。

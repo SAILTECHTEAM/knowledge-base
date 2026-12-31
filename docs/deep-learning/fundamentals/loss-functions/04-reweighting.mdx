@@ -1,0 +1,438 @@
+---
+sidebar_position: 5
+title: "Reweighting: Priors, Difficulty, and Cost Imbalance"
+description: "Weighted cross-entropy, cost-sensitive weights, Focal Loss, and OHEM: reshaping effective risk with sample weights."
+---
+
+# Reweighting: Priors, Difficulty, and Cost Imbalance
+
+Classification training often assumes that classes are roughly balanced in both count and recognition difficulty. In many real tasks, supervision differs by several orders of magnitude in sample count or learning difficulty.
+
+A typical industrial case is single-stage dense object detection. In a RetinaNet-style network, preset candidate boxes (anchors) are laid densely on feature-pyramid grid points so that potential objects are covered at every scale and aspect ratio. For an $800 \times 800$ image, the total number of anchors is often on the order of $10^5$. Among those, only tens of boxes typically match a ground-truth object; most of the image is trivial sky, ground, or uniform background.
+
+A practical question follows: classifying uniform background is easy, and early in training the predicted background probability already approaches $0.99$. If the per-sample error of an easy background is already small, can a hundred thousand such samples still interfere with training?
+
+They can, and they often dominate. The issue is not the size of a single residual but the product of sample count and per-sample error.
+
+Two clues already appeared in earlier notes:
+
+- In Section 2.1 of [Classification](./classification), the Softmax cross-entropy gradient is $\frac{\partial L}{\partial z_k} = p_k - y_k$. Even if an easy background has predicted probability $0.99$, the residual is still $0.01$. Linearly summing a hundred thousand such residuals in one batch yields a total gradient on the order of thousands, easily drowning the update from the few unconverged foreground positives.
+- In Section 3.3 of [Geometric Surrogates](./geometric-surrogates), global linear aggregation has a mathematical consequence: if the optimizer sums over all output units equally, the majority units dominate the total gradient by sheer scale.
+
+Both point to the same conclusion: under extreme imbalance, equal speech in the loss lets easy mass dominate optimization. The loss must intervene explicitly in how much each sample may speak.
+
+This note allocates that speech: it separates prior, cost, and difficulty imbalance, draws the static-versus-dynamic weighting boundary, then treats each intervention in turn.
+
+## Task premise: positive/negative anchor assignment in detection
+
+Before adjusting loss weights, the origin of those hundred thousand labels must be clear.
+
+Positive and negative labels are not a natural property of the data, nor something the network learns. They are assigned by a hand-designed geometric matching rule before training. That rule is **anchor matching**:
+
+1. Compute IoU between every dense anchor and every ground-truth box.
+2. Set an upper and a lower threshold (commonly $0.5$ and $0.4$ in practice):
+   - If an anchor's maximum $\mathrm{IoU}$ with any ground-truth box is $\ge 0.5$, it is hard-labeled as a **positive** and inherits that box's class.
+   - If its $\mathrm{IoU}$ with every ground-truth box is $< 0.4$, it is a **background negative**.
+   - Anchors in between ($0.4 \le \mathrm{IoU} < 0.5$) are usually ignored: no loss, no backpropagation.
+
+The essence of the rule: **anchor assignment is a deterministic geometric map written by hand. Positive/negative identity is independent of the model's current predictions.**
+
+That institutional premise sets the training ecology: no matter the epoch or how well parameters have been learned, the absolute count of background negatives remains hundreds to thousands of times the positives, purely from spatial geometry. The loss cannot change the composition of the sample pool; it must schedule a finite gradient budget inside that fixed set.
+
+## Taxonomy of imbalance: prior, cost, and difficulty
+
+When convergence is slow or recall is low, it is common to lump every issue under "data imbalance" and apply some weighting formula. Vague treatment leads to the wrong tool. Three imbalances of different nature must be separated:
+
+1. **Prior imbalance.** Classes differ sharply in absolute frequency or sampling rate. In street scenes, background pixels often exceed $99\%$, while a rare obstacle may occupy $0.01\%$. This is a prior skew from the world or the sampling process, independent of visual complexity or how hard the model finds the sample.
+2. **Cost imbalance.** Different error directions have unequal downstream consequences. In disease screening, a false negative (missed early patient) delays treatment, far worse than a false positive that only triggers a retest. Cost imbalance is independent of sample counts and of difficulty; it is a utility penalty imposed by an external business system.
+3. **Difficulty imbalance.** Under current parameters, samples differ hugely in how hard they are to fit. Even with strictly one-to-one class counts, a well-lit, sharp subject may saturate at $p > 0.99$ in a few steps, while a heavily occluded, reflective, or blurry sample stays in the ambiguous zone. Difficulty is coupled to the model's learning state.
+
+The core mathematical split is **static versus dynamic weights**.
+
+Prior and cost imbalance are **static**. Class frequencies freeze once the dataset is collected; misclassification penalties are given at task design. Correction weights are constants, fixed before training and constant throughout. Because they do not couple to model outputs, the algebraic distortion of output odds is globally fixed; at inference, a simple analytic map or posterior threshold shift can restore calibration.
+
+Difficulty imbalance is **dynamic**. Whether a sample is easy or hard depends on how $\theta$ currently fits it. Difficulty weights must depend on current predicted confidence and drift as parameters update. That dynamics breaks a fixed measure map, so output confidence cannot be recalibrated by a single global constant.
+
+With that split, the note starts from class weighting for static priors, then decision-sensitive loss for static cost, then soft modulation for dynamic difficulty.
+
+## Class-prior reweighting: inverse frequency and effective number of samples
+
+:::info[At a Glance]
+**Weighted cross-entropy**
+
+- **Definition:** $L_{\mathrm{WCE}} = -\sum_{c=1}^K w_c \, y_c \log p_c$, i.e. each class's cross-entropy is multiplied by a fixed $w_c$. For binary classification, $-[w_1 y \log p + w_0 (1 - y)\log(1 - p)]$. A common choice is inverse class frequency, $w_c \propto 1/N_c$.
+- **Optimum:** no longer the objective conditional posterior. The model's odds $\frac{p}{1-p}$ are scaled to $\frac{w_1}{w_0}$ times the true odds, so rare classes are easier to call, at the cost of probabilities biased toward the rare class.
+- **Gradient:** $\frac{\partial L}{\partial z_k} = w_t (p_k - y_k)$. Every sample of the same class is scaled by the same coefficient. Shrinking the background weight to one tenth reduces total background gradient by the same factor, but the relative mix of easy versus hard backgrounds is unchanged.
+- **Scope:** long-tail classification where class frequencies differ sharply but difficulty within a class is roughly uniform. Inverse-frequency weights do not sense per-sample difficulty and cannot stop a mass of easy backgrounds from suppressing a few hard samples.
+:::
+
+### Inverse-frequency weighting
+
+The direct response to prior imbalance is **weighted cross-entropy**.
+
+Each class $c$ receives a fixed scalar $w_c > 0$:
+
+$$
+L_{\mathrm{WCE}} = -\sum_{c=1}^K w_c \, y_c \log p_c
+$$
+
+Rare-class weights are typically inverse frequency: $w_c \propto \frac{1}{N_c}$, with $N_c$ the class count.
+
+The derivative with respect to unnormalized logits $z_k$ is
+
+$$
+\frac{\partial L_{\mathrm{WCE}}}{\partial z_k} = w_t (p_k - y_k)
+$$
+
+where $t$ is the true class index. Static class weights scale the entire gradient vector of class $t$ by $w_t$: they change the **fixed share of the parameter-update budget allotted to that class**.
+
+That also exposes the blind spot: **class weights have no notion of per-sample difficulty**.
+
+If background weight is lowered from $1.0$ to $0.1$, the absolute background gradient shrinks tenfold; inside those hundred thousand background anchors, the $99{,}000$ easy boxes already at confidence $0.999$ still share equal weight with the few hard boxes near the decision boundary. When easy samples outnumber hard ones by a thousand to one, a single class-level scale cannot unseat easy-sample dominance inside the class.
+
+### Effective number of samples (Class-Balanced Loss)
+
+Even at class-level prior weighting, raw inverse frequency $w_c \propto 1/N_c$ has a theoretical limit. It assumes that each new sample adds information linearly.
+
+In high-dimensional representation space that is usually false. When a class is huge, many samples overlap on the feature manifold. A newly sampled point likely falls in a region already covered; new information shows diminishing returns. Mechanically assigning $1/N_c$ then both wastes the majority class's rich boundary and makes the weight scale overly sensitive to absolute counts.
+
+To model redundant saturation, Cui et al. (2019) introduced the **effective number of samples**. Each sample randomly covers a tiny unit hypervolume; for class size $N_c$, the expected union volume is $E_{N_c}$:
+
+$$
+E_{N_c} = \frac{1 - \beta^{N_c}}{1 - \beta}
+$$
+
+Hyperparameter $\beta \in [0, 1)$ controls overlap of feature volumes. Asymptotics:
+
+- For $N_c = 1$, $E_{N_c} = 1$.
+- As $N_c \to \infty$, $E_{N_c} \to \frac{1}{1 - \beta}$: effective count saturates.
+- As $\beta \to 1$, L'Hôpital's rule gives $E_{N_c} \to N_c$, recovering linear counting.
+
+**Class-balanced loss** then sets weights to the inverse of the effective number:
+
+$$
+w_c \propto \frac{1}{E_{N_c}} = \frac{1 - \beta}{1 - \beta^{N_c}}
+$$
+
+When a majority class has tens of thousands of samples, $1 - \beta^{N_c}$ quickly approaches $1$, so majority weights sit at a reasonable lower bound instead of vanishing under inverse frequency. That is a smoother, more information-theoretic static prior weight for long-tailed data.
+
+### Loss weighting versus data resampling
+
+A common question: if some classes are scarce, why not oversample them (or undersample the majority) at data loading? How does loss weighting differ from resampling?
+
+In expectation, unbiased resampling at a fixed ratio is asymptotically the same objective as a weighted loss. Under mini-batch SGD the dynamics differ:
+
+- **Resampling changes the empirical batch distribution.** For a rare class, oversampling feeds the same image many times in one epoch. Deep nets memorize; repeated exposure to one image encourages fitting high-frequency noise, compression artifacts, or a particular background. Undersampling discards majority samples and loses feature diversity.
+- **Loss weighting leaves the input batch intact.** Forward passes still see the true-distribution mix; diversity is preserved. Only backpropagation scales class gradient steps by the preset weights.
+
+For deep nets, loss weighting is usually more stable and easier to control for generalization than physical resampling.
+
+## Decision-cost reweighting: cost-sensitive matrices and threshold shift
+
+:::info[At a Glance]
+**Cost-sensitive weighting**
+
+- **Definition:** fold asymmetric misclassification costs into loss weights. In binary classification, false-negative cost is $C_{\mathrm{FN}}$ and false-positive cost is $C_{\mathrm{FP}}$. The cost-sensitive loss is $L_{\mathrm{cost}} = - [ C_{\mathrm{FN}} y \log p + C_{\mathrm{FP}} (1 - y) \log(1 - p) ]$.
+- **Optimum:** output odds are scaled exactly by $\frac{C_{\mathrm{FN}}}{C_{\mathrm{FP}}}$ relative to true odds. A default $0.5$ threshold on the model is equivalent to cutting the true posterior at $\tau^\star = \frac{C_{\mathrm{FP}}}{C_{\mathrm{FP}} + C_{\mathrm{FN}}}$.
+- **Scope:** tasks where false positives and false negatives have sharply unequal cost. If predictions are well calibrated, training need not be weighted; shift the decision threshold to $\tau^\star$ at inference. If the downstream system hard-codes $0.5$, cost weights must be applied in training.
+:::
+
+Section 2 classified cost imbalance as an asymmetric utility imposed by an external system. Binary decisions have two error types:
+
+- False negative (miss): true $y=1$ called negative, penalty $C_{\mathrm{FN}}$.
+- False positive (false alarm): true $y=0$ called positive, penalty $C_{\mathrm{FP}}$.
+
+Section 2.2 of [Classification](./classification) showed that if the model outputs a well-calibrated posterior $p^\star = P(Y=1 \mid X=x)$, the training loss need not change: shift the inference threshold to the Bayes-optimal cut
+
+$$
+\tau^\star = \frac{C_{\mathrm{FP}}}{C_{\mathrm{FP}} + C_{\mathrm{FN}}}
+$$
+
+and call positive only when $p > \tau^\star$.
+
+If inference-time threshold shift is so simple, why discuss training-time cost weights in a loss-function series?
+
+Two engineering constraints:
+
+1. **Frozen downstream interfaces.** In many hardware/software stacks the output is a binary switch ($p > 0.5$) or feeds a rule engine that cannot move the threshold.
+2. **Representation collapse under extreme cost.** When the cost ratio is huge (e.g. misses cost a thousand times false alarms) and positives are scarce, unweighted cross-entropy lets the weak early positive gradient drown, so the net never learns positive-discriminative features.
+
+Then asymmetric cost is internalized in the training objective:
+
+$$
+L_{\mathrm{cost}}(p, y) = - \left[ C_{\mathrm{FN}} \cdot y \log p + C_{\mathrm{FP}} \cdot (1 - y) \log(1 - p) \right]
+$$
+
+The conditional expectation under the true posterior $p^\star = P(Y=1 \mid X=x)$ is
+
+$$
+\mathbb{E}[L_{\mathrm{cost}} \mid X=x] = - \left[ p^\star C_{\mathrm{FN}} \log p + (1 - p^\star) C_{\mathrm{FP}} \log(1 - p) \right]
+$$
+
+Differentiating in $p$ and setting the stationary point to zero:
+
+$$
+- \frac{p^\star C_{\mathrm{FN}}}{p} + \frac{(1 - p^\star) C_{\mathrm{FP}}}{1 - p} = 0 \implies \frac{p}{1 - p} = \frac{C_{\mathrm{FN}}}{C_{\mathrm{FP}}} \cdot \frac{p^\star}{1 - p^\star}
+$$
+
+**Cost-weighted loss scales output odds $\frac{p}{1-p}$ linearly by the cost ratio $\frac{C_{\mathrm{FN}}}{C_{\mathrm{FP}}}$.**
+
+At the default hard decision $p > 0.5$ (odds $> 1$):
+
+$$
+\frac{p}{1-p} > 1 \iff \frac{C_{\mathrm{FN}}}{C_{\mathrm{FP}}} \cdot \frac{p^\star}{1 - p^\star} > 1 \iff \frac{p^\star}{1 - p^\star} > \frac{C_{\mathrm{FP}}}{C_{\mathrm{FN}}} \iff p^\star > \frac{C_{\mathrm{FP}}}{C_{\mathrm{FP}} + C_{\mathrm{FN}}}
+$$
+
+**Training-time cost weights algebraically warp the calibration scale so that the model's default $0.5$ boundary implements the Bayes-optimal $\tau^\star$ in the physical world.**
+
+The trade-off is then clear:
+
+- If the cost matrix changes often (e.g. day vs night risk policy), train with standard cross-entropy and move $\tau^\star$ at inference; no retraining.
+- If the decision interface cannot change, or the net must attend to high-cost classes early, use training-time cost weights.
+
+Static tools for prior and cost are now complete. Inverse-frequency and cost weights only reallocate shares **between classes**; they do not stop a hundred thousand easy backgrounds from dominating the global gradient **inside** the candidate pool. Changing easy-sample rule of the gradient requires dynamic difficulty weights that depend on model state.
+
+## Optimization-difficulty reweighting: from OHEM hard truncation to Focal Loss soft modulation
+
+:::info[At a Glance]
+**Focal Loss**
+
+- **Definition:** $L_{\mathrm{FL}} = -\alpha_t (1 - p_t)^\gamma \log(p_t)$. $p_t$ unifies positive/negative confidence, $\gamma \ge 0$ is the focusing parameter, $\alpha_t$ a class-balance factor.
+- **Optimum:** not a proper scoring rule. Parameter updates are pulled toward low-confidence hard samples; output values lose an analytic reading as objective conditional posteriors.
+- **Gradient:** an adaptive decay multiplies the cross-entropy residual. For easy samples ($p_t \to 1$) the decay vanishes as a power; for hard samples ($p_t \to 0$) it approaches $1$ and the gradient is slightly amplified. Cumulative gradient from a mass of easy backgrounds is suppressed by orders of magnitude.
+- **Scope:** single-stage dense candidate screening where easy negatives dominate. With a high fraction of label noise, noise is treated as hard samples and amplified, collapsing the feature space.
+:::
+
+Because static weights cannot distinguish difficulty inside a class, computer vision turned to weights that depend on the current model state.
+
+### Online Hard Example Mining (OHEM)
+
+In two-stage detection, Shrivastava et al. (2016) proposed **Online Hard Example Mining (OHEM)**. After a forward pass computes losses for all anchors, losses are sorted descending, NMS removes highly overlapping boxes, and only the top $N$ hardest samples (e.g. $256$ boxes per image) backpropagate; remaining gradients are dropped.
+
+OHEM's core defect is **nondifferentiable discrete hard truncation**. A step-function switch grants full gradient to selected samples and zeros the rest. Continuous easy-to-hard information is discarded. Worse, if the batch contains mislabeled dirt or severe artifacts, OHEM selects them as Top-$N$ hard examples and backpropagates in full, causing optimization chatter.
+
+### Focal Loss continuous modulation
+
+To replace OHEM's discrete cut, Lin et al. (2017) proposed Focal Loss: a **continuous, smooth, adaptive** difficulty scale.
+
+From binary cross-entropy, define a probability $p_t$ aligned with the true label:
+
+$$
+p_t = \begin{cases}
+p, & \text{if } y = 1 \\
+1 - p, & \text{if } y = 0
+\end{cases}
+$$
+
+Here $p \in [0, 1]$ is the predicted probability of the positive class. $p_t$ near $1$ means a confident correct prediction (easy); small $p_t$ means a severe error or hesitation (hard).
+
+Standard binary CE is $\ell_{\mathrm{CE}}(p_t) = -\log(p_t)$. Focal Loss is
+
+$$
+L_{\mathrm{FL}}(p_t) = -\alpha_t (1 - p_t)^\gamma \log(p_t)
+$$
+
+Two decoupled modulators:
+
+#### Axis 1: focusing parameter $\gamma$
+
+$(1 - p_t)^\gamma$ is the **modulating factor**; $\gamma \ge 0$ sets decay sharpness:
+
+- For a hard sample (decision blur, $p_t \approx 0.5$), $1 - p_t \approx 0.5$. With $\gamma = 2$, the factor is $(0.5)^2 = 0.25$, so much of the loss remains. For worse errors ($p_t \to 0$), the factor approaches $1.0$ and the error is passed in full.
+- For an extremely easy sample (background $p_t = 0.99$), $1 - p_t = 0.01$. With $\gamma = 2$, the factor is $(0.01)^2 = 10^{-4}$: the per-sample loss is attenuated by $10^4$.
+
+Modulating factor versus $p_t$ for several $\gamma$:
+
+| Difficulty | $p_t$ | $\gamma = 0$ | Weak ($\gamma = 0.5$) | $\gamma = 1.0$ | Default ($\gamma = 2.0$) | Extreme ($\gamma = 5.0$) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Severe error / very hard** | 0.1 | 1.000 | 0.949 | 0.900 | **0.810** | 0.590 |
+| **Blurry boundary / medium** | 0.5 | 1.000 | 0.707 | 0.500 | **0.250** | 0.031 |
+| **Routine / fairly easy** | 0.9 | 1.000 | 0.316 | 0.100 | **0.010** | $10^{-5}$ |
+| **Saturated / very easy** | 0.99 | 1.000 | 0.100 | 0.010 | **$10^{-4}$** | $10^{-10}$ |
+
+With $\gamma = 2$, a background at confidence $0.99$ contributes $10^{-4}$ of standard CE. Even a hundred thousand such samples accumulate only about ten units of error, leaving optimizer attention for cores with $p_t \le 0.5$.
+
+In RetinaNet's ResNet-50-FPN ablation, $\gamma = 0$ gave AP $31.1$; $\gamma = 2.0$ raised AP to $34.0$, confirming suppression of easy negatives in dense detection.
+
+#### Axis 2: class-balance factor $\alpha_t$
+
+$\alpha_t \in [0, 1]$ sets the **macro split between positive and negative groups**:
+
+$$
+\alpha_t = \begin{cases}
+\alpha, & \text{if } y = 1 \\
+1 - \alpha, & \text{if } y = 0
+\end{cases}
+$$
+
+$\alpha_t$ and $\gamma$ are orthogonal. $\gamma$ reshapes gradient curvature from current confidence; $\alpha_t$ is a static tint on the two groups' total gradient.
+
+RetinaNet's best pair was $\gamma = 2$ with $\alpha = 0.25$ (positives $0.25$, negatives $0.75$). That looks inverted: positives are scarce, yet $\alpha = 0.25$ is smaller than $0.75$.
+
+After $\gamma = 2$ difficulty modulation, most negatives are easy backgrounds, so negative total loss is already down by hundreds of times across the image. A large $\alpha$ on positives (e.g. $0.75$) would over-weaken negative gradients and hurt false-positive suppression. Authors therefore lowered positive weight to $0.25$ to restore a global positive/negative gradient balance.
+
+## Focal Loss dynamics and statistical meaning
+
+Section 2.4 of [Classification](./classification) sketched Focal Loss derivatives from a calibration angle. This section dissects optimization dynamics and statistics.
+
+### Gradient dynamics
+
+Let the last-layer logit be $z$, with $p = \sigma(z) = \frac{1}{1 + e^{-z}}$. Dropping $\alpha_t$, $L_{\mathrm{FL}} = -(1 - p_t)^\gamma \log p_t$.
+
+Chain and product rules on positives and negatives (full algebra in Appendix 4.A) unify to
+
+$$
+\frac{\partial L_{\mathrm{FL}}}{\partial z} = (p - y) \left[ (1 - p_t)^\gamma - \gamma (1 - p_t)^{\gamma - 1} p_t \log p_t \right]
+$$
+
+Against CE residual $\frac{\partial \ell_{\mathrm{CE}}}{\partial z} = p - y$, the bracket has structure:
+
+- Two terms: direct decay $(1 - p_t)^\gamma$, and a second term. Because $p_t \in (0, 1]$ implies $\log p_t \le 0$, $-\gamma (1 - p_t)^{\gamma - 1} p_t \log p_t$ is **nonnegative**.
+- **Very easy ($p_t \to 1$):** the first term $\to 0$; $1 - p_t \to 0$ in the second. Both collapse; easy gradients are crushed.
+- **Very hard ($p_t \to 0$):** the first term $\to 1$; $\lim_{p_t \to 0} p_t \log p_t = 0$ so the second $\to 0$. Near the blur (e.g. $p_t = 0.01$) with $\gamma = 2$, the second term adds about $+0.09$, and the bracket is about $1.07$.
+
+**Focal Loss does not attenuate hard samples; their gradient magnitude is slightly amplified relative to CE.** Crushing the easy end and mildly boosting the hard end is the mathematical reason it can overturn $10^5$-scale count oppression.
+
+### Statistics: parameter-coupled importance reweighting
+
+In ERM, write Focal Loss as a sample weight times CE:
+
+$$
+L_{\mathrm{FL}}(p_t) = w(p_t; \theta) \cdot \ell_{\mathrm{CE}}(p_t), \quad w(p_t; \theta) = \alpha_t (1 - p_t)^\gamma
+$$
+
+The theoretical objective on data is
+
+$$
+R_{\mathrm{FL}}(\theta) = \mathbb{E}_{(X,Y)} \left[ w(p_t(X;\theta); \theta) \cdot \ell_{\mathrm{CE}}(f_\theta(X), Y) \right]
+$$
+
+**Focal Loss is not a fixed measure change under an exogenous distribution; it is instantaneous importance reweighting tightly coupled to current $\theta$.**
+
+$w(p_t; \theta)$ depends on current predictions, which depend on $\theta$. Along the training trajectory, the "effective sample distribution" drifts every step.
+
+Three facts:
+
+1. **Outputs remain mathematical probabilities:** the head is still Sigmoid or Softmax; components are nonnegative and sum to $1$, inside the probability simplex.
+2. **The objective data prior is unchanged:** $P(Y)$ remains highly skewed; Focal Loss does not physically remove backgrounds.
+3. **Strict calibration is abandoned:** CE is a strictly proper scoring rule whose minimizer is $P(Y=1 \mid X)$. Focal Loss inserts $w(p_t; \theta)$ depending on the prediction itself, so the functional is no longer proper. The optimum theoretically leaves the world's true probabilities; $p$ becomes a discriminant score designed for sample separation.
+
+## Limits and failure modes of dynamic weighting
+
+Focal Loss works in single-stage detection, but "harder current prediction, heavier penalty" has a clear assumption. Applied out of context it hurts.
+
+### Outliers and label noise
+
+Effectiveness assumes **hard samples are genuine, informative edge cases**.
+
+In real data, $p_t \to 0$ usually has two mutually exclusive causes:
+
+- **True hard samples:** real foreground under occlusion, extreme lighting, or complex texture.
+- **Label noise:** missed pedestrians labeled as background, or a pole shadow boxed as an obstacle.
+
+With label noise, difficulty weighting updates in the wrong direction. A pure empty sky cannot be fitted as "vehicle"; $p_t$ stays near $0$.
+
+Focal Loss treats it as a high-value hard sample and keeps maximum weight. The optimizer memorizes wrong labels, tearing the manifold. With noise, Focal Loss is less robust than Huber (see [Regression](./regression)) and even than CE. Section 6.2 of [Relational](./relational) revisits manifold collapse from blindly mining extreme hard negatives in triplet loss.
+
+### Prior imbalance with uniform difficulty
+
+In many long-tail tasks (species classification), class counts tilt by thousands, but image quality is high and features are clean. There is no dense-detection pile-up of $99{,}000$ backgrounds at $p_t > 0.99$.
+
+Easy samples then **support** a robust boundary. Blind Focal Loss ($\gamma = 2$) over-suppresses already-converged gradients, starves most feature dimensions, slows convergence, or underfits. Inverse-frequency or effective-number loss from Section 3 usually outperforms Focal Loss.
+
+### Downstream need for unbiased posteriors
+
+In medical assistance or high-stakes credit, the output is not a binary switch but an input to expected-utility risk:
+
+$$
+\text{expected loss} = P(\text{default} \mid X) \cdot \text{exposure}
+$$
+
+The downstream system needs unbiased alignment of $p$ with physical probability (good calibration). Section 6 noted that Focal Loss abandons proper scoring and warps confidence irreversibly. For class imbalance, prefer CE plus inference threshold shift (Section 4) or analytically correctable static class weights (Section 3), not Focal Loss.
+
+## Summary and open issue: missing structural alignment
+
+Weighted CE, effective-number loss, cost-sensitive weighting, and Focal Loss schedule a gradient budget **inside a preset sample pool** by prior frequency, decision cost, and optimization difficulty.
+
+Every scheme in this note still rests on Section 1: **a complete hand rule (e.g. IoU thresholds) already binds each output unit one-to-one to a label.**
+
+In broader structured prediction that assumption fails:
+
+- In end-to-end ASR or handwriting recognition, audio has hundreds of frames and text tens of characters. No hand rule says which Chinese character frame $137$ corresponds to.
+- In set-prediction detectors (DETR), the network drops the anchor grid and emits a fixed number of unordered boxes. Before the loss, it is unknown which prediction $i$ should align to which object.
+
+When even the correspondence between predictions and labels is unset, how is a loss computed?
+
+That is [Structured Output](./structured-output): the loss must first establish correspondence—by marginalizing alignment latent variables over all paths, or by bipartite matching for a globally optimal permutation—before parameter updates can start.
+
+---
+
+## Appendix 4.A: strict expansion of Focal Loss wrt the logit
+
+This appendix completes the algebra of $\partial L_{\mathrm{FL}} / \partial z$ from Section 6.
+
+Let $p = \sigma(z) = \frac{1}{1 + e^{-z}}$, so $\frac{\partial p}{\partial z} = p(1 - p)$.
+
+$L_{\mathrm{FL}} = -(1 - p_t)^\gamma \log p_t$. Cases:
+
+### Positive ($y = 1$)
+
+$p_t = p$, $L = -(1 - p)^\gamma \log p$.
+
+Product rule in $p$:
+
+$$
+\frac{\partial L}{\partial p} = -\left[ -\gamma(1 - p)^{\gamma - 1} \log p + \frac{(1 - p)^\gamma}{p} \right] = \gamma(1 - p)^{\gamma - 1} \log p - \frac{(1 - p)^\gamma}{p}
+$$
+
+Chain rule $\frac{\partial L}{\partial z} = \frac{\partial L}{\partial p} \cdot p(1 - p)$:
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial z} &= \left[ \gamma(1 - p)^{\gamma - 1} \log p - \frac{(1 - p)^\gamma}{p} \right] \cdot p(1 - p) \\
+&= \gamma(1 - p)^\gamma p \log p - (1 - p)^{\gamma + 1}
+\end{aligned}
+$$
+
+CE positive residual is $p - y = p - 1 = -(1 - p)$. Factoring $p - 1$:
+
+$$
+\frac{\partial L}{\partial z} = (p - 1) \left[ (1 - p)^\gamma - \gamma (1 - p)^{\gamma - 1} p \log p \right]
+$$
+
+### Negative ($y = 0$)
+
+$p_t = 1 - p$, $L = -p^\gamma \log(1 - p)$.
+
+$$
+\frac{\partial L}{\partial p} = -\left[ \gamma p^{\gamma - 1} \log(1 - p) - \frac{p^\gamma}{1 - p} \right] = -\gamma p^{\gamma - 1} \log(1 - p) + \frac{p^\gamma}{1 - p}
+$$
+
+$$
+\begin{aligned}
+\frac{\partial L}{\partial z} &= \left[ -\gamma p^{\gamma - 1} \log(1 - p) + \frac{p^\gamma}{1 - p} \right] \cdot p(1 - p) \\
+&= -\gamma p^\gamma (1 - p) \log(1 - p) + p^{\gamma + 1}
+\end{aligned}
+$$
+
+Negative residual $p - y = p$. Factoring $p$:
+
+$$
+\frac{\partial L}{\partial z} = p \left[ p^\gamma - \gamma p^{\gamma - 1} (1 - p) \log(1 - p) \right]
+$$
+
+With $p_t = 1 - p$ and $1 - p_t = p$:
+
+$$
+\frac{\partial L}{\partial z} = (p - 0) \left[ (1 - p_t)^\gamma - \gamma (1 - p_t)^{\gamma - 1} p_t \log p_t \right]
+$$
+
+### Unified form
+
+Outer factors are both the CE residual $p - y$; inner brackets are isomorphic:
+
+$$
+\frac{\partial L_{\mathrm{FL}}}{\partial z} = (p - y) \left[ (1 - p_t)^\gamma - \gamma (1 - p_t)^{\gamma - 1} p_t \log p_t \right]
+$$
+
+QED.

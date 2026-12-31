@@ -31,6 +31,40 @@ function enableSmoothWheelZoom(lb: PhotoSwipeLightbox): void {
   });
 }
 
+// Pele writes page-layout declarations onto the diagram's root <svg>: the
+// template's `max-width:100%;height:auto`, the zoom controls' collision
+// clamp (`max-width:<px>` + `margin-right`, kept permanently at rest once a
+// scaled-down diagram's text runs under the top-right controls), and the
+// rest-state `touch-action:pan-y` (plus cursor/user-select while zooming).
+// Inside the lightbox the slide is already sized to the diagram, so any of
+// these shrinks the clone to a corner of a large empty background. Strip
+// them; keep everything else — the --pele-*→--_* custom-property bridge the
+// fills/strokes reference, and the font declarations the <text> nodes inherit.
+const ROOT_STYLE_LAYOUT_PROPERTIES = new Set([
+  'width',
+  'height',
+  'max-width',
+  'margin',
+  'margin-right',
+  'display',
+  'touch-action',
+  'cursor',
+  'user-select',
+  'outline',
+]);
+
+function stripRootLayoutStyles(svg: SVGSVGElement): void {
+  const {style} = svg;
+  let kept = '';
+  for (let i = 0; i < style.length; i++) {
+    const property = style.item(i);
+    if (!ROOT_STYLE_LAYOUT_PROPERTIES.has(property)) {
+      kept += `${property}:${style.getPropertyValue(property)};`;
+    }
+  }
+  svg.setAttribute('style', kept);
+}
+
 interface ViewerPoint {
   x: number;
   y: number;
@@ -60,6 +94,9 @@ function mermaidSlideData(svg: SVGSVGElement): SlideData | null {
   // --pele-* → --_* variable bridge that every fill/stroke in the SVG
   // references; stripping it makes fills resolve to black and strokes to
   // none. Unlike Mermaid.js, Pele's style holds no background color.
+  // The layout declarations Pele mixed into that style are dropped — they
+  // cap the clone to its on-page size and leave the slide mostly empty.
+  stripRootLayoutStyles(clone);
   clone.setAttribute('width', '100%');
   clone.setAttribute('height', '100%');
   const html =
