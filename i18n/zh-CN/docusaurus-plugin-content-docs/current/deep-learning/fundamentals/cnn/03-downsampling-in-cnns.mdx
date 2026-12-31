@@ -115,12 +115,14 @@ $$Y = X \downarrow 2 = [x_0, x_2, x_4, x_6]$$
 
 设输入为一个单通道的 $4 \times 4$ 特征图 $X$：
 
-$$X = \begin{bmatrix}
+$$
+X = \begin{bmatrix}
 1 & 3 & 2 & 4 \\
 5 & 7 & 1 & 3 \\
 2 & 0 & 8 & 6 \\
 4 & 2 & 3 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 我们分别施加三种步幅为 2 的下采样操作，使其空间尺寸缩减为 $2 \times 2$。
 
@@ -135,10 +137,12 @@ $$X = \begin{bmatrix}
 
 最终输出为：
 
-$$Y_{\text{max}} = \begin{bmatrix}
+$$
+Y_{\text{max}} = \begin{bmatrix}
 7 & 4 \\
 4 & 8
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 **机制特点**：
 
@@ -157,10 +161,12 @@ $$Y_{\text{max}} = \begin{bmatrix}
 
 最终输出为：
 
-$$Y_{\text{avg}} = \begin{bmatrix}
+$$
+Y_{\text{avg}} = \begin{bmatrix}
 4.0 & 2.5 \\
 2.0 & 4.5
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 **机制特点**：
 
@@ -368,11 +374,13 @@ $$\text{Conv}(K=3, S=2) \quad \Longrightarrow \quad \text{Conv}(K=3, S=1) \;\to\
 
 在工程实现中，通常把步幅为 1 的低通滤波与抽取合并为一个带步幅的深度可分离卷积（Depthwise Conv），其卷积核权重固定为经典的二项式离散近似高斯核（例如一维下的 $[1, 2, 1] / 4$，或二维下的三角/高斯核）：
 
-$$B = \frac{1}{16}\begin{bmatrix}
+$$
+B = \frac{1}{16}\begin{bmatrix}
 1 & 2 & 1 \\
 2 & 4 & 2 \\
 1 & 2 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 #### (2) 在最大池化中替换
 

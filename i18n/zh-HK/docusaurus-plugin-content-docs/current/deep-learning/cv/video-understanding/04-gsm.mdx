@@ -60,7 +60,7 @@ $$
 G_i \in (-1, 1)^{1 \times T \times H \times W} \tag{2}
 $$
 
-注意式 $(2)$ 中的通道維度是 1。這意味着，對於某個給定的時間步 $t$ 和空間座標 $(h, w)$，標量值 $G_i(t, h, w)$ 會自動廣播（broadcast）到該組的所有 $C/2$ 個特徵通道上。因此，GSM 的門控是**空間位置敏感（Spatial-specific）、時間步敏感（Temporal-specific），但組內通道共享（Channel-shared）**的機制。它既不同於 SENet 這類通道注意力（Squeeze-and-Excitation，每個通道一個標量），也不同於逐通道的 3D 深度可分離卷積，這一緊湊約束正是 GSM 控制參數量暴漲的關鍵底牌。下圖是原論文圖 3：分組門控之後，一組前移、一組後移，再與殘差相加。門控是單個 $3\times 3\times 3$ 卷積加 $\tanh$。
+注意式 $(2)$ 中的通道維度是 1。這意味着，對於某個給定的時間步 $t$ 和空間座標 $(h, w)$，標量值 $G_i(t, h, w)$ 會自動廣播（broadcast）到該組的所有 $C/2$ 個特徵通道上。因此，GSM 的門控是**空間位置敏感（Spatial-specific）、時間步敏感（Temporal-specific），但組內通道共享（Channel-shared）** 的機制。它既不同於 SENet 這類通道注意力（Squeeze-and-Excitation，每個通道一個標量），也不同於逐通道的 3D 深度可分離卷積，這一緊湊約束正是 GSM 控制參數量暴漲的關鍵底牌。下圖是原論文圖 3：分組門控之後，一組前移、一組後移，再與殘差相加。門控是單個 $3\times 3\times 3$ 卷積加 $\tanh$。
 
 ![GSM 分組門控與前後向移位](https://arxiv.org/html/1912.00381v2/figures/gsm-group.png)
 

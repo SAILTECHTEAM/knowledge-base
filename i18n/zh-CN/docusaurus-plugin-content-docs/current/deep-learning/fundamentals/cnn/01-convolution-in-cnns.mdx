@@ -93,7 +93,8 @@ $$K = \frac{1}{9}\begin{bmatrix} 1 & 1 & 1 \\ 1 & 1 & 1 \\ 1 & 1 & 1 \end{bmatri
 
 设输入是一张大小为 $4 \times 4$ 的单通道灰度矩阵 $X$，核矩阵 $W$ 的尺寸为 $3 \times 3$：
 
-$$X = \begin{bmatrix}
+$$
+X = \begin{bmatrix}
 1 & 2 & 0 & 1 \\
 0 & 1 & 3 & 2 \\
 2 & 0 & 1 & 0 \\
@@ -103,18 +104,22 @@ W = \begin{bmatrix}
 1 & 0 & 1 \\
 0 & 1 & 0 \\
 1 & 0 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 我们来看输出特征图上第一个位置（左上角，坐标从 $0$ 开始算，记为 $(0, 0)$）的值是如何生成的。
 
 1. **截取局部感受窗口**：在输入矩阵 $X$ 的左上角截取一个与 $W$ 同样尺寸（$3 \times 3$）的子矩阵 $X_{[0:3, 0:3]}$：
-   $$X_{\text{local}} = \begin{bmatrix}
+   $$
+   X_{\text{local}} = \begin{bmatrix}
    1 & 2 & 0 \\
    0 & 1 & 3 \\
    2 & 0 & 1
-   \end{bmatrix}$$
+   \end{bmatrix}
+   $$
 2. **逐元素相乘（Hadamard product）**：将子矩阵中的每一个数字，与核矩阵中相同相对位置的权重相乘：
-   $$\begin{aligned}
+   $$
+   \begin{aligned}
    \text{Products} &= \begin{bmatrix}
    1\times 1 & 2\times 0 & 0\times 1 \\
    0\times 0 & 1\times 1 & 3\times 0 \\
@@ -125,7 +130,8 @@ W = \begin{bmatrix}
    0 & 1 & 0 \\
    2 & 0 & 1
    \end{bmatrix}
-   \end{aligned}$$
+   \end{aligned}
+   $$
 3. **求和与添加偏置**：将上述乘积项全部相加。如果有可学习偏置标量 $b$（假设此处 $b=0$），一并加进去：
    $$Y(0, 0) = 1 + 0 + 0 + 0 + 1 + 0 + 2 + 0 + 1 = 5$$
 
@@ -165,11 +171,13 @@ $$S_{\text{conv}}(i, j) = (I * K)(i, j) = \sum_{m} \sum_{n} I(i-m, j-n) K(m, n) 
 
 在传统计算机视觉中，图像处理工程师必须依靠先验数学经验手工设计核矩阵的权重。例如提取水平边缘的 Sobel 算子：
 
-$$K_{\text{Sobel}} = \begin{bmatrix}
+$$
+K_{\text{Sobel}} = \begin{bmatrix}
 -1 & -2 & -1 \\
 0 & 0 & 0 \\
 1 & 2 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 在输入图像平坦（像素值全相等）的区域，该算子求和结果为 0；在上下两端明暗反差强烈的边缘区域，求和结果会输出绝对值很大的响应。
 
@@ -424,7 +432,7 @@ VGG 系列确立了现代 CNN 设计的一个经典准则：用多个连续堆�
 - 分支三：$1 \times 1$ 卷积后接 $5 \times 5$ 卷积；
 - 分支四：$3 \times 3$ 最大池化后接 $1 \times 1$ 卷积。
 
-各分支通过适当的边界填充（Padding），将各自输出的特征图保持在完全相同的空间分辨率（$H' \times W'$）。最后，系统沿着**通道维度（Channel Dimension）**将这四个分支的输出拼接（Concatenate）起来。
+各分支通过适当的边界填充（Padding），将各自输出的特征图保持在完全相同的空间分辨率（$H' \times W'$）。最后，系统沿着**通道维度（Channel Dimension）** 将这四个分支的输出拼接（Concatenate）起来。
 
 ![Inception 模块（带 1×1 降维）：四个并联分支分别为 1×1 卷积、1×1 接 3×3 卷积、1×1 接 5×5 卷积、3×3 最大池化接 1×1 卷积，四路输出沿通道维度拼接](/img/dl_img/cnn/inception-module.png)
 
@@ -448,7 +456,7 @@ $$Y(p_0) = \sum_{p_n \in \mathcal{R}} W(p_n) \cdot X(p_0 + p_n)$$
 
 ### 空洞卷积：改变固定采样间隔
 
-**空洞卷积（Dilated / Atrous Convolution）**在核元素之间人为插入“间隔”，从而在不引入额外参数、不增加计算量的前提下快速扩大感受野。
+**空洞卷积（Dilated / Atrous Convolution）** 在核元素之间人为插入“间隔”，从而在不引入额外参数、不增加计算量的前提下快速扩大感受野。
 
 它引入了一个超参数——空洞率（Dilation Rate $d$）。当 $d=1$ 时，退化为标准卷积；当 $d > 1$ 时，采样点之间的步距变为 $d$。
 
@@ -474,7 +482,7 @@ $$K' = K + (K - 1)(d - 1)$$
 
 空洞卷积虽然放大了间距，但每个核的采样几何形状依然是一个僵硬的等距正方形网格。自然界中的物体轮廓通常是多变且弯曲的（例如飘动的衣物、俯仰的动物躯体）。
 
-**可变形卷积（Deformable Convolutional Networks, DCN）**彻底打破了规则矩形网格的束缚，允许每个采样网格点在水平与垂直方向上自由发生空间形变。
+**可变形卷积（Deformable Convolutional Networks, DCN）** 彻底打破了规则矩形网格的束缚，允许每个采样网格点在水平与垂直方向上自由发生空间形变。
 
 其输出计算公式在采样坐标中直接增加了一个偏移量项 $\Delta p_n$：
 
@@ -499,7 +507,7 @@ $$p = p_0 + p_n + \Delta p_n$$
 
 网络预测出的偏移量 $\Delta p_n$ 是连续实数，这意味着计算出的新坐标 $p$ 几乎必定是浮点数（例如横坐标 $2.3$、纵坐标 $4.7$）。但数字图像特征图只在离散的整数坐标上存在数值。
 
-为了让反向传播梯度能够顺利传递给偏移量生成网络，系统采用**双线性插值（Bilinear Interpolation）**来获取非整数坐标处的特征值。
+为了让反向传播梯度能够顺利传递给偏移量生成网络，系统采用**双线性插值（Bilinear Interpolation）** 来获取非整数坐标处的特征值。
 
 设任意连续坐标为 $p = (q_x + \alpha, q_y + \beta)$，其中 $q_x, q_y$ 为整数底，$\alpha, \beta \in [0, 1)$ 为小数部分。该点的数值由其包围的四个最近邻整数像素加权求得：
 

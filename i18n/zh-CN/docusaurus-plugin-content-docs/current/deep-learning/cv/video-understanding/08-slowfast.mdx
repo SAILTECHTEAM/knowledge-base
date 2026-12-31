@@ -205,7 +205,7 @@ $$
 
 既然两条路径各司其职，那么快路抽取的细粒度运动特征如何反哺慢路呢？
 
-在 SlowFast 中，信息流是通过跨分支的**侧向连接（Lateral Connections）**由 Fast 向 Slow 单向注入的。单向传递的设计合乎逻辑，慢路需要动态运动信息来辅助动作分类，而快路为了保持极致的轻量化与高频敏感度，不宜被慢路复杂的空间大通道特征所干扰。
+在 SlowFast 中，信息流是通过跨分支的**侧向连接（Lateral Connections）** 由 Fast 向 Slow 单向注入的。单向传递的设计合乎逻辑，慢路需要动态运动信息来辅助动作分类，而快路为了保持极致的轻量化与高频敏感度，不宜被慢路复杂的空间大通道特征所干扰。
 
 由于两条路径在时间轴与通道轴上的张量形状均不一致，侧向连接必须解决维度匹配问题。融合发生在 pool1 之后与 res2、res3、res4 每个阶段的末尾。设快路的输出特征为 $F_{\text{fast}} \in \mathbb{R}^{\beta C \times \alpha T \times H \times W}$，慢路的对应特征为 $F_{\text{slow}} \in \mathbb{R}^{C \times T \times H \times W}$。
 

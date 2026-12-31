@@ -60,7 +60,7 @@ $$
 G_i \in (-1, 1)^{1 \times T \times H \times W} \tag{2}
 $$
 
-注意式 $(2)$ 中的通道维度是 1。这意味着，对于某个给定的时间步 $t$ 和空间坐标 $(h, w)$，标量值 $G_i(t, h, w)$ 会自动广播（broadcast）到该组的所有 $C/2$ 个特征通道上。因此，GSM 的门控是**空间位置敏感（Spatial-specific）、时间步敏感（Temporal-specific），但组内通道共享（Channel-shared）**的机制。它既不同于 SENet 这类通道注意力（Squeeze-and-Excitation，每个通道一个标量），也不同于逐通道的 3D 深度可分离卷积，这一紧凑约束正是 GSM 控制参数量暴涨的关键底牌。下图是原论文图 3：分组门控之后，一组前移、一组后移，再与残差相加。门控是单个 $3\times 3\times 3$ 卷积加 $\tanh$。
+注意式 $(2)$ 中的通道维度是 1。这意味着，对于某个给定的时间步 $t$ 和空间坐标 $(h, w)$，标量值 $G_i(t, h, w)$ 会自动广播（broadcast）到该组的所有 $C/2$ 个特征通道上。因此，GSM 的门控是**空间位置敏感（Spatial-specific）、时间步敏感（Temporal-specific），但组内通道共享（Channel-shared）** 的机制。它既不同于 SENet 这类通道注意力（Squeeze-and-Excitation，每个通道一个标量），也不同于逐通道的 3D 深度可分离卷积，这一紧凑约束正是 GSM 控制参数量暴涨的关键底牌。下图是原论文图 3：分组门控之后，一组前移、一组后移，再与残差相加。门控是单个 $3\times 3\times 3$ 卷积加 $\tanh$。
 
 ![GSM 分组门控与前后向移位](https://arxiv.org/html/1912.00381v2/figures/gsm-group.png)
 

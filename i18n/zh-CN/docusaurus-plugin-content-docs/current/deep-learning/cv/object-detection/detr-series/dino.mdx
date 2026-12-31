@@ -15,7 +15,7 @@ description: "DINO 如何在查询初始化（Mixed Query Selection）、几何�
 :::warning[检测 DINO 与自监督 DINO 的区别]
 在计算机视觉文献中存在两个名称相同的 DINO 工作，两者面向的研究问题与技术谱系完全不同，不能混淆：
 
-1. **自监督 DINO（Caron 等人，2021）及其后续演进（DINOv2、DINOv3）：** 属于**自监督视觉表征学习（Self-Supervised Representation Learning）**范畴，其核心机制是利用自蒸馏（Knowledge Distillation）在无标注的大规模图像集上预训练视觉骨干网络（如 Vision Transformer），不涉及目标检测中的集合匹配与坐标回归；
+1. **自监督 DINO（Caron 等人，2021）及其后续演进（DINOv2、DINOv3）：** 属于**自监督视觉表征学习（Self-Supervised Representation Learning）** 范畴，其核心机制是利用自蒸馏（Knowledge Distillation）在无标注的大规模图像集上预训练视觉骨干网络（如 Vision Transformer），不涉及目标检测中的集合匹配与坐标回归；
 2. **检测 DINO（Zhang 等人，2022）：** 即本篇所解析的端到端目标检测器。其命名来自于技术血统的缩写。它与自监督 DINO 之间不存在任何谱系继承关系，既不依赖自监督预训练权重，也不是自监督表征的下游适配；
 3. **Grounding DINO：** 是后续将检测 DINO 与文本特征进行跨模态对齐的开放词表检测器，属于多模态检测衍生任务。
 :::
@@ -71,7 +71,7 @@ flowchart LR
 
 ![原论文 Figure 5：三种查询初始化方式的对照。蓝色实心方块是内容向量，空心蓝框是位置锚框，灰色圆角矩形是编码器与解码器。(a) 位置与内容都来自静态参数，与输入图像无关；(b) Query Selection 一次产出锚框与内容两路，两路都接在编码器的 Top-K 特征上；(c) 只有锚框一路接 Query Selection，内容向量仍然以静态参数的身份单独进入解码器。图片来源：DINO，arXiv:2203.03605](/img/cv_img/detr-series/dino_fig5_query_selection.png)
 
-DINO 的**混合查询选择（Mixed Query Selection）**做法很直接：把 (b) 中通往 content query 的那条支路去掉，只留下 positional query（Figure 5(c)），对空间位置与特征内容采取非对称的初始化策略：
+DINO 的**混合查询选择（Mixed Query Selection）** 做法很直接：把 (b) 中通往 content query 的那条支路去掉，只留下 positional query（Figure 5(c)），对空间位置与特征内容采取非对称的初始化策略：
 
 - **positional query（4D 锚框）：** 完全由编码器最后一层特征经过辅助分类与回归头筛选出的 Top-$K$ 提案框 $(x, y, w, h)$ 进行动态初始化；
 - **content query（语义向量）：** 依然保持为**与具体输入图像无关的静态可学习参数（Learnable Embeddings）**。

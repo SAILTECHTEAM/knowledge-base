@@ -45,7 +45,7 @@ services:
 | 目標 | 命令 |
 | :--- | :--- |
 | **實時查看日誌** | `docker compose logs -f <service>` |
-| **搜索錯誤** | `docker compose logs | grep -i error` |
+| **搜索錯誤** | `docker compose logs \| grep -i error` |
 | **按時間查看** | `docker compose logs --since 15m <service>` |
 
 :::tip[日誌保留]

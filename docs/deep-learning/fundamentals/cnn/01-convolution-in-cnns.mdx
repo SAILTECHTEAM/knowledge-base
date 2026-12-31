@@ -93,7 +93,8 @@ Stripped of the physical shell of signal processing, "convolution" in a deep lea
 
 Let the input be a $4 \times 4$ single-channel grayscale matrix $X$, and let the kernel matrix $W$ have size $3 \times 3$:
 
-$$X = \begin{bmatrix}
+$$
+X = \begin{bmatrix}
 1 & 2 & 0 & 1 \\
 0 & 1 & 3 & 2 \\
 2 & 0 & 1 & 0 \\
@@ -103,18 +104,22 @@ W = \begin{bmatrix}
 1 & 0 & 1 \\
 0 & 1 & 0 \\
 1 & 0 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 Consider how the value at the first position of the output feature map (the top-left corner, with coordinates counted from $0$, written $(0, 0)$) is generated.
 
 1. **Cut out the local receptive window**: extract a submatrix $X_{[0:3, 0:3]}$ of the same size as $W$ ($3 \times 3$) from the top-left corner of the input matrix $X$:
-   $$X_{\text{local}} = \begin{bmatrix}
+   $$
+   X_{\text{local}} = \begin{bmatrix}
    1 & 2 & 0 \\
    0 & 1 & 3 \\
    2 & 0 & 1
-   \end{bmatrix}$$
+   \end{bmatrix}
+   $$
 2. **Element-wise multiplication (Hadamard product)**: multiply each number in the submatrix by the weight at the same relative position in the kernel matrix:
-   $$\begin{aligned}
+   $$
+   \begin{aligned}
    \text{Products} &= \begin{bmatrix}
    1\times 1 & 2\times 0 & 0\times 1 \\
    0\times 0 & 1\times 1 & 3\times 0 \\
@@ -125,7 +130,8 @@ Consider how the value at the first position of the output feature map (the top-
    0 & 1 & 0 \\
    2 & 0 & 1
    \end{bmatrix}
-   \end{aligned}$$
+   \end{aligned}
+   $$
 3. **Sum and add the bias**: sum all the product terms above. If a learnable bias scalar $b$ exists (assume $b=0$ here), add it as well:
    $$Y(0, 0) = 1 + 0 + 0 + 0 + 1 + 0 + 2 + 0 + 1 = 5$$
 
@@ -166,11 +172,13 @@ For both the feature extraction capability of the forward pass and the gradient 
 
 In classical computer vision, image processing engineers must hand-design the weights of kernel matrices using prior mathematical experience. The Sobel operator for extracting horizontal edges is one example:
 
-$$K_{\text{Sobel}} = \begin{bmatrix}
+$$
+K_{\text{Sobel}} = \begin{bmatrix}
 -1 & -2 & -1 \\
 0 & 0 & 0 \\
 1 & 2 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 In regions where the input image is flat (all pixel values equal), the sum of this operator is 0; in edge regions with a strong light-dark contrast between top and bottom, the sum produces a response with a large absolute value.
 

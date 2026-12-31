@@ -18,7 +18,7 @@ description: "剖析 Group DETR 如何通过组间解耦的一对多匹配与分
 
 ### 正样本监督稀缺问题
 
-在传统卷积目标检测器（如 Faster R-CNN、RetinaNet 或 FCOS）中，训练期普遍采用**一对多分配（One-to-Many Assignment）**策略：对于图像中的每一个真实目标（Ground Truth, GT），算法会根据空间交并比（IoU）或中心采样区域，将数十个甚至上百个候选锚框或特征图像素标记为正样本。
+在传统卷积目标检测器（如 Faster R-CNN、RetinaNet 或 FCOS）中，训练期普遍采用**一对多分配（One-to-Many Assignment）** 策略：对于图像中的每一个真实目标（Ground Truth, GT），算法会根据空间交并比（IoU）或中心采样区域，将数十个甚至上百个候选锚框或特征图像素标记为正样本。
 
 以单阶段无锚框检测器 FCOS 为例，一个真实目标框内部往往有数十个空间特征点同时被赋予前景分类标签与中心度连续回归目标。在反向传播时，这几十个空间位置同时向骨干网络与特征金字塔回传边界框几何残差梯度与分类梯度。
 
@@ -120,7 +120,7 @@ $$
 \mathbf{Q} = \left\{ \mathbf{Q}_1, \mathbf{Q}_2, \dots, \mathbf{Q}_K \right\}, \quad \text{其中每组 } \mathbf{Q}_k \in \mathbb{R}^{N \times C}
 $$
 
-解码器随之输出 $K$ 组预测集合 $\left\{ \mathbf{Y}_1, \mathbf{Y}_2, \dots, \mathbf{Y}_K \right\}$。在计算匹配与监督损失时，算法执行**组内一对一（Group-Wise One-to-One）**分配：
+解码器随之输出 $K$ 组预测集合 $\left\{ \mathbf{Y}_1, \mathbf{Y}_2, \dots, \mathbf{Y}_K \right\}$。在计算匹配与监督损失时，算法执行**组内一对一（Group-Wise One-to-One）** 分配：
 
 $$
 \sigma_k = \arg\min_{\sigma \in \mathfrak{S}_N} \sum_{n=1}^N \mathcal{L}_{\text{cost}}(y_n, \hat{y}_{\sigma(n)}^{(k)}), \quad k = 1, 2, \dots, K
@@ -147,7 +147,7 @@ $$
 
 然而，仅仅把查询分成 $K$ 组跑 $K$ 次匹配还不够。原论文实验（Table 7(c)）给出了一个极为关键的消融现象：
 
-如果仅仅采用分组一对一匹配，但在解码器内部依然让所有 $K \times N$ 个查询进行全局自注意力交互，模型的性能提升非常微弱（从 32.6 AP 仅提升至 34.8 AP）；只有当对自注意力施加**严格的分组隔离（Separate Self-Attention）**后，性能才进一步跃升至 **37.6 AP**（净提升 2.8 AP）。
+如果仅仅采用分组一对一匹配，但在解码器内部依然让所有 $K \times N$ 个查询进行全局自注意力交互，模型的性能提升非常微弱（从 32.6 AP 仅提升至 34.8 AP）；只有当对自注意力施加**严格的分组隔离（Separate Self-Attention）** 后，性能才进一步跃升至 **37.6 AP**（净提升 2.8 AP）。
 
 :::info[问题]
 

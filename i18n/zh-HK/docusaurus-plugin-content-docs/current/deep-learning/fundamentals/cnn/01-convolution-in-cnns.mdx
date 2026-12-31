@@ -93,7 +93,8 @@ $$K = \frac{1}{9}\begin{bmatrix} 1 & 1 & 1 \\ 1 & 1 & 1 \\ 1 & 1 & 1 \end{bmatri
 
 設輸入是一張大小為 $4 \times 4$ 的單通道灰度矩陣 $X$，核矩陣 $W$ 的尺寸為 $3 \times 3$：
 
-$$X = \begin{bmatrix}
+$$
+X = \begin{bmatrix}
 1 & 2 & 0 & 1 \\
 0 & 1 & 3 & 2 \\
 2 & 0 & 1 & 0 \\
@@ -103,18 +104,22 @@ W = \begin{bmatrix}
 1 & 0 & 1 \\
 0 & 1 & 0 \\
 1 & 0 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 我們來看輸出特徵圖上第一個位置（左上角，座標從 $0$ 開始算，記為 $(0, 0)$）的值是如何生成的。
 
 1. **截取局部感受窗口**：在輸入矩陣 $X$ 的左上角截取一個與 $W$ 同樣尺寸（$3 \times 3$）的子矩陣 $X_{[0:3, 0:3]}$：
-   $$X_{\text{local}} = \begin{bmatrix}
+   $$
+   X_{\text{local}} = \begin{bmatrix}
    1 & 2 & 0 \\
    0 & 1 & 3 \\
    2 & 0 & 1
-   \end{bmatrix}$$
+   \end{bmatrix}
+   $$
 2. **逐元素相乘（Hadamard product）**：將子矩陣中的每一個數字，與核矩陣中相同相對位置的權重相乘：
-   $$\begin{aligned}
+   $$
+   \begin{aligned}
    \text{Products} &= \begin{bmatrix}
    1\times 1 & 2\times 0 & 0\times 1 \\
    0\times 0 & 1\times 1 & 3\times 0 \\
@@ -125,7 +130,8 @@ W = \begin{bmatrix}
    0 & 1 & 0 \\
    2 & 0 & 1
    \end{bmatrix}
-   \end{aligned}$$
+   \end{aligned}
+   $$
 3. **求和與添加偏置**：將上述乘積項全部相加。如果有可學習偏置標量 $b$（假設此處 $b=0$），一併加進去：
    $$Y(0, 0) = 1 + 0 + 0 + 0 + 1 + 0 + 2 + 0 + 1 = 5$$
 
@@ -165,11 +171,13 @@ $$S_{\text{conv}}(i, j) = (I * K)(i, j) = \sum_{m} \sum_{n} I(i-m, j-n) K(m, n) 
 
 在傳統計算機視覺中，圖像處理工程師必須依靠先驗數學經驗手工設計核矩陣的權重。例如提取水平邊緣的 Sobel 算子：
 
-$$K_{\text{Sobel}} = \begin{bmatrix}
+$$
+K_{\text{Sobel}} = \begin{bmatrix}
 -1 & -2 & -1 \\
 0 & 0 & 0 \\
 1 & 2 & 1
-\end{bmatrix}$$
+\end{bmatrix}
+$$
 
 在輸入圖像平坦（像素值全相等）的區域，該算子求和結果為 0；在上下兩端明暗反差強烈的邊緣區域，求和結果會輸出絕對值很大的響應。
 
@@ -424,7 +432,7 @@ VGG 系列確立了現代 CNN 設計的一個經典準則：用多個連續堆�
 - 分支三：$1 \times 1$ 卷積後接 $5 \times 5$ 卷積；
 - 分支四：$3 \times 3$ 最大池化後接 $1 \times 1$ 卷積。
 
-各分支通過適當的邊界填充（Padding），將各自輸出的特徵圖保持在完全相同的空間分辨率（$H' \times W'$）。最後，系統沿着**通道維度（Channel Dimension）**將這四個分支的輸出拼接（Concatenate）起來。
+各分支通過適當的邊界填充（Padding），將各自輸出的特徵圖保持在完全相同的空間分辨率（$H' \times W'$）。最後，系統沿着**通道維度（Channel Dimension）** 將這四個分支的輸出拼接（Concatenate）起來。
 
 ![Inception 模塊（帶 1×1 降維）：四個並聯分支分別為 1×1 卷積、1×1 接 3×3 卷積、1×1 接 5×5 卷積、3×3 最大池化接 1×1 卷積，四路輸出沿通道維度拼接](/img/dl_img/cnn/inception-module.png)
 
@@ -448,7 +456,7 @@ $$Y(p_0) = \sum_{p_n \in \mathcal{R}} W(p_n) \cdot X(p_0 + p_n)$$
 
 ### 空洞卷積：改變固定採樣間隔
 
-**空洞卷積（Dilated / Atrous Convolution）**在核元素之間人為插入“間隔”，從而在不引入額外參數、不增加計算量的前提下快速擴大感受野。
+**空洞卷積（Dilated / Atrous Convolution）** 在核元素之間人為插入“間隔”，從而在不引入額外參數、不增加計算量的前提下快速擴大感受野。
 
 它引入了一個超參數——空洞率（Dilation Rate $d$）。當 $d=1$ 時，退化為標準卷積；當 $d > 1$ 時，採樣點之間的步距變為 $d$。
 
@@ -474,7 +482,7 @@ $$K' = K + (K - 1)(d - 1)$$
 
 空洞卷積雖然放大了間距，但每個核的採樣幾何形狀依然是一個僵硬的等距正方形網格。自然界中的物體輪廓通常是多變且彎曲的（例如飄動的衣物、俯仰的動物軀體）。
 
-**可變形卷積（Deformable Convolutional Networks, DCN）**徹底打破了規則矩形網格的束縛，允許每個採樣網格點在水平與垂直方向上自由發生空間形變。
+**可變形卷積（Deformable Convolutional Networks, DCN）** 徹底打破了規則矩形網格的束縛，允許每個採樣網格點在水平與垂直方向上自由發生空間形變。
 
 其輸出計算公式在採樣座標中直接增加了一個偏移量項 $\Delta p_n$：
 
@@ -499,7 +507,7 @@ $$p = p_0 + p_n + \Delta p_n$$
 
 網絡預測出的偏移量 $\Delta p_n$ 是連續實數，這意味着計算出的新座標 $p$ 幾乎必定是浮點數（例如橫座標 $2.3$、縱座標 $4.7$）。但數字圖像特徵圖只在離散的整數座標上存在數值。
 
-為了讓反向傳播梯度能夠順利傳遞給偏移量生成網絡，系統採用**雙線性插值（Bilinear Interpolation）**來獲取非整數座標處的特徵值。
+為了讓反向傳播梯度能夠順利傳遞給偏移量生成網絡，系統採用**雙線性插值（Bilinear Interpolation）** 來獲取非整數座標處的特徵值。
 
 設任意連續座標為 $p = (q_x + \alpha, q_y + \beta)$，其中 $q_x, q_y$ 為整數底，$\alpha, \beta \in [0, 1)$ 為小數部分。該點的數值由其包圍的四個最近鄰整數像素加權求得：
 

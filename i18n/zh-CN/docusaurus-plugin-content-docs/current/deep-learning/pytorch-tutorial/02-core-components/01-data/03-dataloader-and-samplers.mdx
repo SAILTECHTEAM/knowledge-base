@@ -10,7 +10,7 @@ description: 深入讲解 DataLoader 运行期策略，掌握 Sampler 机制、�
 
 ## 采样的艺术：Sampler 层
 
-许多开发者以为高级的数据控制都在 Dataset 层，但实际上，控制**“模型在每一轮看到哪些数据、以什么顺序看到”**的灵魂在于 `Sampler`。
+许多开发者以为高级的数据控制都在 Dataset 层，但实际上，控制 **“模型在每一轮看到哪些数据、以什么顺序看到”** 的灵魂在于 `Sampler`。
 
 对于 Map-style 数据集，PyTorch 提供了丰富的采样器：
 
@@ -25,7 +25,7 @@ description: 深入讲解 DataLoader 运行期策略，掌握 Sampler 机制、�
 
 ## 批处理的灵魂：`collate_fn`
 
-如果说 Sampler 决定了“拿哪几个索引”，那么 `collate_fn` 就决定了**“这几个样本如何合并成一个 Batch”**。
+如果说 Sampler 决定了“拿哪几个索引”，那么 `collate_fn` 就决定了 **“这几个样本如何合并成一个 Batch”**。
 
 默认的 `default_collate` 非常聪明：它能自动为 Tensor 增加批次维度，把 NumPy 数组和 Python 数字转为 Tensor，甚至会原样保留字典和元组的外层结构。
 

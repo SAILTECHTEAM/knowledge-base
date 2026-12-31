@@ -82,7 +82,7 @@ for n in [0, N), co in [0, Cout), i in [0, Hout), j in [0, Wout):   # 外四層�
 
 既然直接循環難以利用硬件性能，領域內自然會思考：**能否把不規則的滑動窗口點積，轉化為硬件最擅長、優化最成熟的基礎算子？**
 
-在數值計算領域，高度優化的**通用矩陣乘法（General Matrix Multiply, GEMM）**已經經歷了數十年的極致打磨（如 BLAS 庫、Intel MKL、OpenBLAS、NVIDIA cuBLAS/CUTLASS）。如果能把四維卷積映射成一次標準的二維矩陣乘法 $Y = A \cdot B$，我們就能直接享受硬件廠商為矩陣乘法榨乾硬件性能的全部紅利。
+在數值計算領域，高度優化的**通用矩陣乘法（General Matrix Multiply, GEMM）** 已經經歷了數十年的極致打磨（如 BLAS 庫、Intel MKL、OpenBLAS、NVIDIA cuBLAS/CUTLASS）。如果能把四維卷積映射成一次標準的二維矩陣乘法 $Y = A \cdot B$，我們就能直接享受硬件廠商為矩陣乘法榨乾硬件性能的全部紅利。
 
 這種將圖像空間局部感受野重排為矩陣列（或行）的技術，被稱為 **`im2col`（Image to Column）**。
 
@@ -274,7 +274,7 @@ flowchart LR
 
 儘管 GPU 的板載全局顯存（HBM / GDDR）帶寬可達數 TB/s，但與成千上萬個計算核心每秒需要的浮點操作數相比，這依然是極其杯水車薪的瓶頸。如果每個線程在計算一個乘加時都直接從全局顯存讀取數據，總線會在瞬間被堵死。
 
-解決這個問題的唯一途徑，是利用計算核心旁邊的片上極速存儲——**共享內存（Shared Memory / SRAM）**與**通用寄存器（Registers）**。
+解決這個問題的唯一途徑，是利用計算核心旁邊的片上極速存儲——**共享內存（Shared Memory / SRAM）** 與**通用寄存器（Registers）**。
 
 #### 為什麼分塊能帶來數據複用？
 
