@@ -1,0 +1,534 @@
+---
+sidebar_position: 2
+title: "Convolution in CNNs"
+description: "How a convolutional layer turns local input into output features: from signal-processing convolution and cross-correlation to multi-channel computation, receptive fields, and deformable sampling."
+---
+
+# Convolution in CNNs
+
+:::info[Scope]
+This article is organized around a single core question: how exactly does the convolutional layer of a convolutional neural network (CNN) transform local input into output features, and which mathematical and engineering prior assumptions are embedded in this computational structure?
+
+The discussion starts from response superposition in classical signal processing, which clarifies where the flip and the shift in the convolution formula come from. It then moves to the cross-correlation operation over multi-dimensional tensors used in deep learning, and analyzes in detail the core mechanisms of parameter sharing, receptive field expansion, and sampling grid deformation.
+:::
+
+## Why Convolution Appears in Signal Processing
+
+In many engineering texts, convolution appears directly as a summation formula with a flipped index. Without knowing the physical problem it is meant to solve, readers are often puzzled: why must one of the two sequences be flipped when they are multiplied? Why must the sum of the subscripts stay constant?
+
+To understand this form, there is no need to memorize the algebraic properties of convolution first. A concrete physical process should be used instead — the dynamic response of a system to its input.
+
+### From a Single Impulse to an Arbitrary Input
+
+Suppose a discrete-time system is being observed. The system could be a filtering circuit, an acoustic reverberation room, or a simple algorithmic program. An input signal is applied at some moment in time, and the system produces a series of output responses over the time that follows.
+
+Consider the simplest case first: at time $t=0$, the system receives an impulse of strength $1$ (in discrete signal terms, the unit impulse $\delta[n]$, which is $1$ at $n=0$ and $0$ at every other moment). The reaction of the system is defined as the **unit impulse response**, written $h[n]$.
+
+$h[n]$ is a sequence over time $n$. For example, if a hand is clapped at $n=0$, the system produces an echo of magnitude $1$ at $n=0$, decaying to $0.5$ at $n=1$, decaying to $0.2$ at $n=2$, and vanishing afterwards. The sequence is then $h = [1, 0.5, 0.2]$.
+
+Now consider a more general input signal sequence $x[n]$. At different moments the environment applies excitations of different strengths to the system: $x[0]$, $x[1]$, $x[2]$, and so on. What is the total output of the system at some particular future moment $n$?
+
+Two idealized assumptions are introduced for the system, and they are essential:
+
+1. **Linearity**: doubling the input doubles the response proportionally; when several inputs occur simultaneously, the response produced by the system equals the arithmetic sum of the responses that each input would have produced alone.
+2. **Time-Invariance**: the response characteristics of the system itself do not change as time passes. The echo waveform produced by clapping today is exactly the same as the echo waveform produced by clapping tomorrow, merely shifted along the time axis by the corresponding amount.
+
+Under these two assumptions, any complex input signal $x[n]$ can be decomposed into a series of impulse signals occurring at different times with different strengths:
+
+$$x[n] = \sum_{k=-\infty}^{\infty} x[k]\delta[n-k]$$
+
+Here $x[k]$ is the strength of the impulse applied at time $k$. Since the system is time-invariant, the response to a unit input excitation at time $k$ is the baseline response $h$ shifted $k$ time steps to the right, that is $h[n-k]$. Since the system is linear, the response to an excitation of strength $x[k]$ is $x[k]h[n-k]$.
+
+The total state of the system at time $n$ is therefore the superposition of the lingering influence of every input that has been applied over history:
+
+$$y[n] = \sum_{k=-\infty}^{\infty} x[k] h[n-k]$$
+
+This is the defining formula of discrete convolution.
+
+### What Each Term of the Convolution Formula Represents
+
+Every physical variable in this summation can be taken apart:
+
+- $n$: **the moment currently being observed**. It is the time coordinate of the output signal.
+- $k$: **the historical moment at which an event occurred**. The summation runs over $k$, meaning that all inputs that occurred in the past are traced back.
+- $x[k]$: **the strength of the excitation given to the system at time $k$**.
+- $n-k$: **the time difference elapsed between the occurrence of the excitation and the moment of observation**.
+- $h[n-k]$: **how much influence a pulse still retains at the current moment $n$** after decaying for $n-k$ time units.
+
+The $n-k$ appearing in the formula essentially reflects **the relative reversal between the direction of time flow and the direction of influence decay**.
+
+Suppose the system output at $n=3$ is wanted.
+
+- The input at $k=3$ has just occurred (it has elapsed $3-3=0$ time steps), and contributes $x[3]h[0]$.
+- The input at $k=2$ occurred one time step ago (it has elapsed $3-2=1$ time step), and contributes $x[2]h[1]$.
+- The input at $k=1$ occurred two time steps ago, and contributes $x[1]h[2]$.
+
+The input sequence is arranged in chronological order ($x[1], x[2], x[3]$), but the earlier an input occurred, the later the system response parameter it queries turns out to be ($h[2], h[1], h[0]$). For the products of the relative time differences to line up, the sequences must undergo a left-right flip before being multiplied element by element.
+
+The physical system must be distinguished here from the purely mathematical abstraction: in the setting of a linear time-invariant system, the "flip" arises from the geometric relationship between physical causality and the flow of time, whereas in the purely mathematical definition convolution is simply an algebraic operation that satisfies commutativity and associativity. Not every convolution kernel in later computer vision can be forced into the image of some physical system releasing "decaying echoes" over time.
+
+### From Time Signals to Two-Dimensional Images
+
+When the object of study changes from a one-dimensional time series to a two-dimensional planar image, the independent variable changes from a single time scalar to a spatial vector composed of a row coordinate and a column coordinate.
+
+Let the image input be $I(i, j)$ and the spatial response kernel be $K(m, n)$. The expression for two-dimensional discrete convolution is obtained by extending the one-dimensional form along orthogonal directions:
+
+$$S(i, j) = (I * K)(i, j) = \sum_{m} \sum_{n} I(i-m, j-n) K(m, n)$$
+
+Here the flip in the formula becomes a two-directional flip: the kernel matrix must be folded both vertically and horizontally.
+
+In classical image processing, this operation is commonly used for spatial filtering. A simple averaging smoothing kernel, for example, has every element equal to $\frac{1}{9}$:
+
+$$K = \frac{1}{9}\begin{bmatrix} 1 & 1 & 1 \\ 1 & 1 & 1 \\ 1 & 1 & 1 \end{bmatrix}$$
+
+It averages the pixel at each position together with its neighboring pixels. High-frequency local noise cancels itself out in the process, and the whole image takes on a blurred and smoothed appearance. The kernel used here is centrosymmetric, so it remains identical to itself after a vertical or horizontal flip. Precisely because of this symmetry, flipping or not flipping makes no difference in traditional image processing, which laid the groundwork for the simplification of computation in later deep learning frameworks.
+
+---
+
+## How "Convolution" Is Actually Computed in CNNs
+
+Stripped of the physical shell of signal processing, "convolution" in a deep learning framework usually appears as a very concrete and mechanical tensor slicing and dot-product operation. To see where every number comes from, the batch and channel dimensions are removed first, and the simplest case of a single input matrix and a single kernel matrix is examined.
+
+### How a Local Window Produces One Output Value
+
+Let the input be a $4 \times 4$ single-channel grayscale matrix $X$, and let the kernel matrix $W$ have size $3 \times 3$:
+
+$$X = \begin{bmatrix}
+1 & 2 & 0 & 1 \\
+0 & 1 & 3 & 2 \\
+2 & 0 & 1 & 0 \\
+1 & 1 & 2 & 1
+\end{bmatrix}, \quad
+W = \begin{bmatrix}
+1 & 0 & 1 \\
+0 & 1 & 0 \\
+1 & 0 & 1
+\end{bmatrix}$$
+
+Consider how the value at the first position of the output feature map (the top-left corner, with coordinates counted from $0$, written $(0, 0)$) is generated.
+
+1. **Cut out the local receptive window**: extract a submatrix $X_{[0:3, 0:3]}$ of the same size as $W$ ($3 \times 3$) from the top-left corner of the input matrix $X$:
+   $$X_{\text{local}} = \begin{bmatrix}
+   1 & 2 & 0 \\
+   0 & 1 & 3 \\
+   2 & 0 & 1
+   \end{bmatrix}$$
+2. **Element-wise multiplication (Hadamard product)**: multiply each number in the submatrix by the weight at the same relative position in the kernel matrix:
+   $$\begin{aligned}
+   \text{Products} &= \begin{bmatrix}
+   1\times 1 & 2\times 0 & 0\times 1 \\
+   0\times 0 & 1\times 1 & 3\times 0 \\
+   2\times 1 & 0\times 0 & 1\times 1
+   \end{bmatrix} \\
+   &= \begin{bmatrix}
+   1 & 0 & 0 \\
+   0 & 1 & 0 \\
+   2 & 0 & 1
+   \end{bmatrix}
+   \end{aligned}$$
+3. **Sum and add the bias**: sum all the product terms above. If a learnable bias scalar $b$ exists (assume $b=0$ here), add it as well:
+   $$Y(0, 0) = 1 + 0 + 0 + 0 + 1 + 0 + 2 + 0 + 1 = 5$$
+
+After this value has been produced, the computation window slides one cell to the right over the input matrix, cutting out $X_{[0:3, 1:4]}$, repeating the element-wise multiplication and summation, and producing the value at output position $(0, 1)$. Once the horizontal sweep reaches the boundary, the window wraps to a new line, returns to the leftmost column, moves down one cell, and continues scanning.
+
+After all positions that can fully accommodate the $3 \times 3$ window have been visited, a $2 \times 2$ output matrix is generated.
+
+```text
+Input window (3x3)    Kernel (3x3)                                Output feature map (2x2)
+[ 1  2  0 ]           [ 1  0  1 ]
+[ 0  1  3 ]     *     [ 0  1  0 ]    -->    [ 5  . ]
+[ 2  0  1 ]           [ 1  0  1 ]           [ .  . ]
+```
+
+### The Difference Between Mathematical Convolution and Cross-Correlation
+
+A reader comparing this with the mathematical formulas above will immediately notice a mismatch in one computational detail: in the multiplication and summation above, the top-left element of the input window is multiplied directly by the top-left element of the kernel matrix, with **no "vertical flip and horizontal flip" performed at all**.
+
+In signal processing and functional analysis, the sliding dot-product operation that does not flip the kernel is called **cross-correlation**:
+
+$$S_{\text{corr}}(i, j) = (I \star K)(i, j) = \sum_{m} \sum_{n} I(i+m, j+n) K(m, n)$$
+
+Strict mathematical convolution, by contrast, is:
+
+$$S_{\text{conv}}(i, j) = (I * K)(i, j) = \sum_{m} \sum_{n} I(i-m, j-n) K(m, n) = \sum_{m} \sum_{n} I(i+m, j+n) K(-m, -n)$$
+
+The only physical difference between the two is whether the kernel matrix is rotated by 180 degrees about its center.
+
+Why does the deep learning field implement cross-correlation in code while consistently keeping the name "convolution"?
+
+The reason is that the weight parameters inside a convolution kernel of a neural network are not static mathematical operators given in advance. They are **randomly initialized and learned autonomously by the gradient descent algorithm through backpropagation**.
+
+Suppose a visual task requires extracting the vertical edge feature of alternating light and dark from left to right. Under the mathematical convolution definition this requires a kernel $K_{\text{math}}$. If cross-correlation is used in the framework, then after the optimizer converges, the learned weights automatically take on the numerical arrangement $K_{\text{corr}}$ obtained by rotating $K_{\text{math}}$ by 180 degrees.
+
+For both the feature extraction capability of the forward pass and the gradient optimization of backpropagation, there is no functional difference between learning the flipped matrix and learning the original one. Given that, omitting the in-memory rearrangement and flip of the matrix from every forward computation is the more direct and efficient choice. Modern deep learning frameworks (such as PyTorch and TensorFlow) call operator libraries such as cuDNN underneath, and their Conv2d defaults to cross-correlation.
+
+### From Fixed Filters to Learnable Parameters
+
+In classical computer vision, image processing engineers must hand-design the weights of kernel matrices using prior mathematical experience. The Sobel operator for extracting horizontal edges is one example:
+
+$$K_{\text{Sobel}} = \begin{bmatrix}
+-1 & -2 & -1 \\
+0 & 0 & 0 \\
+1 & 2 & 1
+\end{bmatrix}$$
+
+In regions where the input image is flat (all pixel values equal), the sum of this operator is 0; in edge regions with a strong light-dark contrast between top and bottom, the sum produces a response with a large absolute value.
+
+In a convolutional neural network, three frequently confused concepts must be separated:
+
+- **Convolution operation**: a stateless algebraic rule whose inputs are a data matrix and a kernel matrix, and whose output is their sliding dot product.
+- **Kernel weights and bias**: the parameter tensors that reside in device memory inside the network model and are updated by gradients during training.
+- **Convolutional layer**: a structural unit of a deep learning network. A complete convolutional layer usually contains a weighted and biased convolution computation, batch normalization (optional), and a non-linear activation function (such as ReLU or GELU).
+
+The convolution operation itself is a strictly linear transformation. Without a subsequent non-linear activation function, no matter how many convolutional layers are stacked, the output can only express a complex linear combination of the input, and the network is unable to learn the hierarchical non-linear geometric patterns of an image.
+
+---
+
+## Why CNNs Use Local Connectivity and Weight Sharing
+
+In a multilayer perceptron (MLP / fully connected layer), every dimension of the input is connected to every neuron of the output. When the image input grows from low resolution to a regular image (for example a 3-channel $1000 \times 1000$ pixel image, which flattens into a $3 \times 108$-dimensional vector), the fully connected mapping faces two fatal obstacles: a parameter explosion that makes the computation impossible to support, and a pronounced tendency to overfit severely.
+
+The convolutional layer reshapes the topology of full connectivity by introducing two extremely strong inductive biases: **local connectivity** and **weight sharing**.
+
+### What Local Connectivity Restricts
+
+Suppose the input is a $1000 \times 1000$ single-channel grayscale image, and the output feature map keeps roughly the same size (about $10^6$ neurons).
+
+With a fully connected mapping, every neuron on the output side must be connected to all $10^6$ pixels on the input side. The size of the weight matrix of a single layer is:
+
+$$10^6 \times 10^6 = 10^{12} \text{ parameters}$$
+
+By contrast, in a convolution with a $3 \times 3$ kernel, the value at any coordinate $(i, j)$ of the output feature map is determined only by the 9 pixels in the $3 \times 3$ neighborhood centered at $(i, j)$ of the input image.
+
+```text
+Fully connected (dense connectivity)     Local connectivity (kernel size 3)
+     Input     Output                            Input     Output
+     x_1 ------> y_1                             x_1 ---\
+     x_2 ------> y_1                             x_2 ------> y_2
+     x_3 ------> y_1                             x_3 ---/
+     ...                                         x_4
+     x_N ------> y_1                             x_5
+(each y_i depends on all x_j)               (each y_i depends only on the local x_j neighborhood)
+```
+
+From the viewpoint of graph theory and matrices, local connectivity forces the dense weight matrix of a fully connected layer to degenerate into an **extremely sparse banded matrix (a generalization of the Toeplitz matrix)**. Structurally it excludes outright the possibility that the pixel at row 1, column 1 interacts directly and linearly with the pixel at row 800, column 800 in the very first layer.
+
+This topological restriction rests on an underlying natural prior: **spatial locality**. In natural images, nearby pixels combine into edges, textures, and blobs and are strongly correlated, while distant pixels are often numerically independent of one another. Higher-level global semantics are left to be established indirectly by the layer-by-layer expansion of the receptive field in the subsequent layers of the network, and do not require the cost of global connectivity at the earliest stage of perception.
+
+### What It Means to Use the Same Weights at Every Position
+
+Local connectivity reduces the number of connections per output neuron from $10^6$ to 9, but if an independent set of 9 weights were used at every sliding window position across the image, the whole image would still require:
+
+$$10^6 \times 9 = 9 \times 10^6 \text{ parameters}$$
+
+The convolutional structure goes one step further and states: **when the sampling window slides to any position on the input plane, the kernel matrix parameters it multiplies are exactly the same set of values.** This constraint is **weight sharing**.
+
+Once weight sharing is introduced, no matter how large the input image is, the core parameter count of this layer for spatial feature extraction shrinks to the fixed kernel size:
+
+$$3 \times 3 = 9 \text{ parameters}$$
+
+Two concepts must be clearly separated:
+
+- **The same processing rule across positions**: the sliding window uses exactly the same algebraic expression whether it stops at the top-left corner or the bottom-right corner, with identical parameters.
+- **The same output at all positions**: this is impossible. The output is the dot product of the kernel weights and the input pixels of the current window. Since the local pixel content differs sharply at different positions of the image, the resulting output feature map still retains rich position-sensitive responses.
+
+The realistic assumption behind weight sharing is the **stationary statistics of features**. If a kernel has learned to detect "a vertical edge going from dark to light", then whether that edge appears in the sky, on a building outline, or on the ground, the geometric structure it represents is consistent at the low level. There is no need to train one vertical edge detector in the top-left corner of the image and then train a separate, completely identical detector in the bottom-right corner.
+
+### Translation Equivariance and Its Conditions
+
+Because weight sharing exists, the convolution operation exhibits an important mathematical property: **translation equivariance**.
+
+Many people tend to confuse translation equivariance with translation invariance:
+
+- **Translation invariance**: the input is translated and the output is **completely unchanged**: $f(g(x)) = f(x)$. This is usually the goal pursued by the final classification task (for a picture of a kitten, whether the kitten is on the left or on the right, the classification head should output the label "cat").
+- **Translation equivariance**: the input is translated and the output is **translated by the corresponding amount**: $f(g(x)) = g'(f(x))$.
+
+Consider this from the discrete index definition. Let the input signal be $x[n]$ and the sliding processing operator of the system be:
+
+$$y[n] = (x \star w)[n] = \sum_{k} x[n+k] w[k]$$
+
+If the input signal is shifted to the right by $s$ units, written $x_{\text{shift}}[n] = x[n-s]$, and the shifted signal is substituted into the operator:
+
+$$y_{\text{shift}}[n] = \sum_{k} x_{\text{shift}}[n+k] w[k] = \sum_{k} x[n-s+k] w[k] = y[n-s]$$
+
+The derivation shows that the feature response value that originally appeared at coordinate $n$ on the output feature map moves unchanged to coordinate $n-s$ after the shift. The feature itself neither disappears nor deforms; only its spatial coordinate shifts together with the input.
+
+It must be pointed out, however, that **translation equivariance has strict conditions for holding in practical engineering systems, and does not hold unconditionally**:
+
+1. **Boundary padding**: padding constants at the image edges (such as zero padding) breaks the symmetry of local translation. When an object approaches the edge of the image, the padded pixels intrude into the computation window and change the output response.
+2. **Downsampling and stride (> 1)**: a stride $S > 1$ makes the sampling grid skip. Translation equivariance then holds only when the input translation is exactly an integer multiple of the stride (that is, a translation of $k \times S$ pixels); when the translation is not an integer multiple of the stride, the sampling grid aligns to a different phase and the output feature map can no longer be matched by a simple translation. The deep reasons why stride-based decimation breaks translation sensitivity and causes aliasing in the frequency domain are treated in [downsampling](./downsampling-in-cnns).
+
+---
+
+## How Multi-Channel Convolution Organizes Information
+
+Real digital images are usually not single grayscale matrices. An RGB image contains 3 channels — red, green, and blue; in intermediate layers of a network the channel count often expands further to 64, 128, 512, or even higher. How computation is scheduled across channels is at the core of understanding the computational flow of a modern CNN.
+
+### From One Input Channel to Multiple Input Channels
+
+Suppose the input feature map has $C_{\text{in}} = 3$ channels and a spatial size of $H \times W$. For now the goal remains to produce **a single-channel output feature map**.
+
+At this point, a single two-dimensional kernel is no longer sufficient. A weight combination containing 3 two-dimensional kernel slices is needed:
+
+- Kernel slice $W_0$ scans input channel 0;
+- Kernel slice $W_1$ scans input channel 1;
+- Kernel slice $W_2$ scans input channel 2.
+
+The spatial size of every kernel slice is $K_h \times K_w$.
+
+```text
+Input channel 0 (H x W)   *  Kernel slice 0 (Kh x Kw)  -->  Intermediate plane 0 (H' x W')
+                                                                    \
+Input channel 1 (H x W)   *  Kernel slice 1 (Kh x Kw)  -->  Intermediate plane 1 (H' x W')  == elementwise sum ==>  Single output channel (H' x W')
+                                                                    /
+Input channel 2 (H x W)   *  Kernel slice 2 (Kh x Kw)  -->  Intermediate plane 2 (H' x W')
+```
+
+The computation proceeds in two steps:
+
+1. Each input channel is convolved independently in two dimensions with its corresponding kernel slice, producing $C_{\text{in}}$ intermediate feature maps of exactly the same spatial size;
+2. The values of these $C_{\text{in}}$ intermediate feature maps are accumulated pointwise at the **same spatial coordinates**, and a shared scalar bias $b$ is added.
+
+The scalar value of the output feature map at spatial coordinate $(i, j)$ is computed as:
+
+$$Y(i, j) = \left( \sum_{c=0}^{C_{\text{in}}-1} \sum_{m=0}^{K_h-1} \sum_{n=0}^{K_w-1} X(c, i+m, j+n) W(c, m, n) \right) + b$$
+
+The figure below instantiates this formula with concrete numbers: the three channels each take the same $3 \times 3$ window and multiply it element-wise with the corresponding kernel slice, yielding the scalars $308$, $-498$, and $164$; after the three are summed and the bias $b = 1$ is added, the value at the top-left position of the output feature map is $-25$.
+
+![One three-channel convolution computation: the R, G, and B input channels are each multiplied element-wise with their kernel slice, the three scalars are summed, and a shared bias is added to obtain one value on the single-channel output](/img/dl_img/cnn/three-channel-convolution.gif)
+
+The data of each input channel is extracted spatially by the kernel slice and, along the depth dimension, linearly added and fused into a single plane.
+
+### From One Output Channel to Multiple Output Channels
+
+If the task requires the output feature map to have $C_{\text{out}}$ channels, the "generate one output channel" unit described above is simply replicated $C_{\text{out}}$ times, with **each copy using completely independent parameters**.
+
+Strict terminology is used here to define the concepts at different levels and avoid confusion:
+
+- **2D kernel slice**: a two-dimensional weight array of size $K_h \times K_w$, bound to one particular input channel.
+- **3D filter**: a collection of $C_{\text{in}}$ two-dimensional kernels, of size $C_{\text{in}} \times K_h \times K_w$. It consumes all input channels and produces the features of **one** output channel.
+- **4D weight tensor of a convolutional layer**: a four-dimensional tensor composed of $C_{\text{out}}$ three-dimensional filters, whose canonical tensor shape is:
+
+$$C_{\text{out}} \times C_{\text{in}} \times K_h \times K_w$$
+
+Adding the bias term, the bias vector has a length equal to the number of output channels $C_{\text{out}}$, and the parameter count of the whole convolutional layer is:
+
+$$\text{Params} = C_{\text{out}} \times (C_{\text{in}} \times K_h \times K_w) + C_{\text{out}}$$
+
+### What Channels and Kernels Actually Mean
+
+In many introductory tutorials, all convolution kernels are explained as "detectors" for specific patterns — for example, channel 1 measures horizontal lines and channel 2 measures yellow circles. This concrete analogy still has some shadow of truth in shallow networks, but it departs from reality in deep networks.
+
+- **Raw image channels**: the RGB channels have sensor dimensions with strict photometric definitions from the physical world, and each channel represents the light intensity of a specific band.
+- **Intermediate feature channels**: after several layers of non-linear mapping, an intermediate channel becomes a coordinate basis in a high-dimensional feature space. One channel represents a scalar projection of the high-dimensional hidden space.
+
+Different channels capture responses to **different types of abstract attributes**. In a deep network, the activation of one channel may correlate with "whether a feather texture is present" or "whether a streamlined surface is present", but the vast majority of channels are continuous expressions produced by decoupling and intertwining several complex semantic patterns. Channels should not be anthropomorphized and given a ready-made everyday visual word.
+
+### Why $1 \times 1$ Convolutions Are Still Useful
+
+When the kernel size is shrunk to the extreme case $K_h = 1, K_w = 1$, many beginners wonder: it covers no local neighborhood of pixels and extracts no spatial geometric context, so what is the point of a $1 \times 1$ convolution?
+
+Substituting $K_h = 1, K_w = 1$ into the multi-channel computation formula:
+
+$$Y(c_{\text{out}}, i, j) = \left( \sum_{c_{\text{in}}=0}^{C_{\text{in}}-1} X(c_{\text{in}}, i, j) W(c_{\text{out}}, c_{\text{in}}, 0, 0) \right) + b(c_{\text{out}})$$
+
+Observing this expression, the spatial coordinate $(i, j)$ stays completely still during the summation. The operation in fact does something purely elemental: **for every spatial position in the image, take its vector across all input channels $X[:, i, j] \in \mathbb{R}^{C_{\text{in}}}$ and perform a standard matrix-vector multiplication with the weight matrix, mapping it to the output vector $Y[:, i, j] \in \mathbb{R}^{C_{\text{out}}}$.**
+
+```text
+Input feature (Cin x H x W)               1x1 weight matrix (Cout x Cin)                Output feature (Cout x H x W)
+Channel vector (depth Cin)                [ w_00  w_01 ... w_0,Cin ]                    Channel vector (depth Cout)
+  [ x_0(i,j) ]                            [ w_10  w_11 ... w_1,Cin ]                      [ y_0(i,j) ]
+  [ x_1(i,j) ]            *               [        ...             ]         =            [ y_1(i,j) ]
+  [    ...   ]                            [ w_C,0 w_C,1 ... w_C,Cin]                      [    ...   ]
+  [ x_Cin(i,j) ]                                                                          [ y_Cout(i,j) ]
+(mixes channels at position (i,j) without changing the spatial structure)
+```
+
+The essence of a $1 \times 1$ convolution is **a fully connected transformation along the channel dimension, with weights fully shared along the spatial dimension**. It serves two core purposes:
+
+1. **Expansion and reduction of the channel dimension**: by controlling whether $C_{\text{out}}$ is greater or smaller than $C_{\text{in}}$, channel capacity can be compressed or expanded freely, greatly reducing the computational load of the subsequent large-kernel convolution (as in the ResNet bottleneck module);
+2. **Cross-channel information integration and non-linear injection**: features scattered across multiple channels are linearly combined, and a non-linear activation function is attached afterwards to strengthen feature interaction.
+
+---
+
+## What Kernel Size, Stride, and Padding Change
+
+Three hyperparameters in the convolution computation directly determine how the input tensor is geometrically remapped into the output tensor: kernel size $K$, padding $P$, and stride $S$.
+
+### How the Output Size Is Computed
+
+Let the length of the input along some spatial direction be $L_{\text{in}}$, with $P$ pixels padded symmetrically at both ends, a kernel size of $K$, and a sliding stride of $S$ per step.
+
+The total span covered by the whole input is $L_{\text{in}} + 2P$.
+When the kernel sits at the leftmost starting position, it occupies $K$ pixels itself. The total physical space left for the kernel to slide forward is $(L_{\text{in}} + 2P) - K$.
+Since each step advances $S$ pixels, the total number of complete steps that can be taken is:
+
+$$\left\lfloor \frac{L_{\text{in}} + 2P - K}{S} \right\rfloor$$
+
+Adding the first step at the starting position, the final spatial length $L_{\text{out}}$ of the output feature map is:
+
+$$L_{\text{out}} = \left\lfloor \frac{L_{\text{in}} + 2P - K}{S} \right\rfloor + 1$$
+
+- **Padding $P$**: primarily controls the rate at which the spatial resolution of the feature map decays, and preserves information in the boundary regions of the image. Without padding ($P=0$), the feature map shrinks by one ring with every convolution, and a deep network cannot maintain sufficient resolution.
+- **Stride $S$**: determines the interval at which the computation window slides in the input space. $S > 1$ selects computation positions with a period of $S$, reducing the spatial resolution of the output feature map to roughly $1/S$ of the original. Its deeper effects on spatial geometry and frequency-domain sampling are covered in [downsampling](./downsampling-in-cnns).
+
+### How the Receptive Field Evolves with Depth
+
+In a convolutional network, three concepts must be clearly distinguished:
+
+- **Output size**: the tensor dimension size of the feature map (such as $28 \times 28$).
+- **Sampling location**: the specific discrete grid index at which the current window is aligned on the input.
+- **Receptive field (RF)**: the region of input pixels that influences the computed value of a neuron on the output feature map.
+
+In the first convolutional layer ($K_1, S_1=1$), one feature point of the output obviously sees only the $K_1 \times K_1$ local region of the input image. Its receptive field is $K_1$.
+
+When a second convolutional layer (kernel size $K_2$, stride $S_2$) is stacked, one point on the second-layer feature map depends on a $K_2 \times K_2$ region of the first-layer feature map. These $K_2$ adjacent points are separated by one cell on the first-layer feature map, which corresponds to a physical jump interval on the original input determined exactly by the stride $S_1$ of the first layer.
+
+The general forward recursion of the receptive field follows from this. Let $RF_l$ be the receptive field of the output neuron of layer $l$ relative to the input image. Then:
+
+$$RF_l = RF_{l-1} + (K_l - 1) \times J_{l-1}$$
+
+where $J_{l-1}$ is the cumulative stride span (jump) of all preceding layers:
+
+$$J_{l-1} = \prod_{i=1}^{l-1} S_i, \quad J_0 = 1$$
+
+This recursion reveals an important conclusion: **the rate at which the receptive field expands is directly tied to the strides of the preceding layers**. Without downsampling (a constant stride of 1), the receptive field can only grow slowly and linearly; once a downsampling with a stride greater than 1 is introduced, the physical distance that one kernel unit of a later layer spans on the original image is multiplied, and the receptive field begins to expand exponentially.
+
+### Large Kernels Versus Stacked Small Kernels
+
+The VGG series established a classic criterion of modern CNN design: replacing a single large convolutional layer (such as $5 \times 5$ or $7 \times 7$) with several consecutively stacked $3 \times 3$ convolutional layers.
+
+A strict comparison is made between two consecutive $3 \times 3$ convolutional layers (stride 1) and a single $5 \times 5$ convolutional layer.
+
+Assume that both the input channels and the output channels are $C$:
+
+| Architecture | Equivalent receptive field from input to output | Weight parameter count | Non-linear activations |
+| --- | --- | --- | --- |
+| Single $5 \times 5$ convolutional layer | $5 \times 5$ | $25 C^2$ | 1 |
+| Two stacked $3 \times 3$ convolutional layers | $3 + (3-1) = 5$, i.e. $5 \times 5$ | $2 \times (9 C^2) = 18 C^2$ | 2 |
+
+The comparison shows:
+
+1. **Parameter count and floating-point operation count**: the parameter count of the two-$3 \times 3$ structure is only $\frac{18}{25} = 72\%$ of that of the $5 \times 5$ structure, a significant reduction in computational overhead;
+2. **Non-linear expressive power**: stacked small kernels can embed non-linear activations such as ReLU between the two transformations, and can therefore fit more complex discriminative manifolds than a single large kernel.
+
+This does not mean that the two schemes are completely equivalent in every dimension. A single large kernel lets all pixels inside the $5 \times 5$ window interact directly and linearly within one stage, whereas stacked small kernels cover that region indirectly through the transmission of intermediate hidden neurons, and the capacity bottleneck of the intermediate channels imposes an implicit constraint on the combination of spatial patterns. Moreover, large convolution kernels usually achieve a higher hardware parallelism density on modern GPUs, while extremely fragmented small convolutional layers can be limited by memory bandwidth.
+
+### Optional Example: How Inception Combines Different Kernel Sizes
+
+When it is unknown which receptive field size is most favorable for the current features, the Inception module proposed by GoogLeNet adopts a multi-branch parallel design.
+
+Within a single computation stage, it no longer chooses between $3 \times 3$ and $5 \times 5$, but sends the same input feature map simultaneously into four branches:
+
+- Branch 1: $1 \times 1$ convolution;
+- Branch 2: $1 \times 1$ convolution followed by a $3 \times 3$ convolution;
+- Branch 3: $1 \times 1$ convolution followed by a $5 \times 5$ convolution;
+- Branch 4: $3 \times 3$ max pooling followed by a $1 \times 1$ convolution.
+
+With appropriate padding, each branch keeps its output feature map at exactly the same spatial resolution ($H' \times W'$). Finally, the system concatenates the outputs of the four branches along the **channel dimension**.
+
+![Inception module with 1×1 dimensionality reduction: the four parallel branches are a 1×1 convolution, a 1×1 followed by a 3×3 convolution, a 1×1 followed by a 5×5 convolution, and a 3×3 max pooling followed by a 1×1 convolution, whose four outputs are concatenated along the channel dimension](/img/dl_img/cnn/inception-module.png)
+
+This structure allows the network to exploit $1 \times 1$ to capture channel characteristics, $3 \times 3$ to capture small and medium scale patterns, and $5 \times 5$ to capture larger scale contours at the same depth, leaving the decision on receptive field size to the end-to-end gradient optimization process.
+
+---
+
+## Changing Where We Sample: Dilated and Deformable Convolution
+
+Standard convolution has one iron rule for spatial sampling: **the grid points sampled by the kernel weights must be a compact, tightly packed, regular rectangular lattice**.
+
+Expressed with discrete vectors, let the central output coordinate be $p_0$. The local sampling offset set of a standard $3 \times 3$ convolution is:
+
+$$\mathcal{R} = \{ (-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0), (1, 1) \}$$
+
+The output computation formula is:
+
+$$Y(p_0) = \sum_{p_n \in \mathcal{R}} W(p_n) \cdot X(p_0 + p_n)$$
+
+This fixed regular grid limits the ability of convolution to adapt to non-rigid objects and very large fields of view. To break this limitation, dilated convolution and deformable convolution have been developed.
+
+### Dilated Convolution: Changing the Fixed Sampling Interval
+
+**Dilated (atrous) convolution** artificially inserts "gaps" between the kernel elements, thereby enlarging the receptive field rapidly without introducing extra parameters or extra computation.
+
+It introduces one hyperparameter, the dilation rate $d$. When $d=1$, it degenerates to standard convolution; when $d > 1$, the spacing between sampling points becomes $d$.
+
+The sampling grid is then reshaped as:
+
+$$\mathcal{R}_d = \{ d \cdot p_n \mid p_n \in \mathcal{R} \}$$
+
+and the output formula becomes:
+
+$$Y(p_0) = \sum_{p_n \in \mathcal{R}} W(p_n) \cdot X(p_0 + d \cdot p_n)$$
+
+![Sampling comparison between standard convolution (left, d = 1) and dilated convolution (right, d = 2): both use a 3×3 kernel with 9 parameters, but the d = 2 sampling points (shown in dark color) are taken every other pixel, expanding the effective receptive field from 3×3 to 5×5](/img/dl_img/cnn/dilated-conv-d1-d2.png)
+
+For a kernel of original size $K \times K$, introducing a dilation rate $d$ changes its effective spatial span to:
+
+$$K' = K + (K - 1)(d - 1)$$
+
+In dense prediction tasks such as semantic segmentation, traditional networks rely on strided convolution or pooling to reduce the feature map resolution in exchange for a large field of view, but this permanently destroys fine-grained spatial position information. Dilated convolution allows the network to possess a receptive field covering large targets in the whole image **while keeping the feature map at high resolution without downsampling**.
+
+Dilated convolution does have an inherent structural defect: **gridding artifacts**. Because the sampling grid is sparse, the pixels between adjacent sampling points take part in no computation at all. Stacking many layers with the same dilation rate causes the information sampling to develop "honeycomb holes" and lose local continuity.
+
+### Deformable Convolution: Introducing Offsets into the Sampling Positions
+
+Dilated convolution widens the spacing, but the sampling geometry of each kernel remains a rigid equidistant square grid. Object contours in nature are usually variable and curved (for example, flowing cloth or the body of an animal pitching up and down).
+
+**Deformable convolution (DCN)** breaks free of the regular rectangular grid entirely, allowing every sampling grid point to deform freely in the horizontal and vertical directions.
+
+Its output computation formula adds an offset term $\Delta p_n$ directly to the sampling coordinates:
+
+$$Y(p_0) = \sum_{p_n \in \mathcal{R}} W(p_n) \cdot X(p_0 + p_n + \Delta p_n)$$
+
+Three core computational steps are required to realize this mechanism.
+
+#### Step 1: Where Do the Offsets Come From?
+
+The offsets are not hand-specified rules coming from outside; they are generated by the network itself, learned from the data.
+
+The system builds an independent lightweight convolutional layer in parallel (an offset layer), which acts directly on the current input feature map. If the main kernel has 9 sampling points and each point needs two displacement scalars, $(x, y)$, then the output channel count of the offset convolutional layer is set to $2 \times 9 = 18$. After this layer processes the input features, it directly outputs the set of offset vectors $\{ \Delta p_n \}$ corresponding to each spatial position.
+
+#### Step 2: How Do the Offsets Change the Sampling Coordinates?
+
+For a position $p_0$ on the feature map, the absolute coordinate that the standard grid would access is $p_0 + p_n$. This physical coordinate is now added directly to the offset, becoming a new spatial coordinate:
+
+$$p = p_0 + p_n + \Delta p_n$$
+
+The offset can point inside the local window, or it can be stretched all the way to distant irregular positions according to the deformation of the target object.
+
+#### Step 3: How Are Values Fetched from the Input Feature Map at Fractional Coordinates?
+
+The offsets $\Delta p_n$ predicted by the network are continuous real numbers, which means the computed coordinates $p$ are almost certainly floating point (for example, horizontal coordinate $2.3$, vertical coordinate $4.7$). But digital image feature maps only carry values at discrete integer coordinates.
+
+So that the gradient of backpropagation can flow smoothly into the offset-generating network, **bilinear interpolation** is used to fetch the feature value at non-integer coordinates.
+
+Let an arbitrary continuous coordinate be $p = (q_x + \alpha, q_y + \beta)$, where $q_x, q_y$ are the integer bases and $\alpha, \beta \in [0, 1)$ are the fractional parts. The value at that point is obtained as a weighted sum of its four surrounding nearest-neighbor integer pixels:
+
+$$X(p) = \sum_{q} G(q, p) \cdot X(q)$$
+
+where the bilinear interpolation kernel function $G(q, p)$ factorizes into a product of two one-dimensional kernels:
+
+$$G(q, p) = \max(0, 1 - |q_x - p_x|) \cdot \max(0, 1 - |q_y - p_y|)$$
+
+Since the interpolation function is continuous and differentiable everywhere with respect to the sampling coordinate $p$, the error gradient during backpropagation can flow not only into the kernel weights $W$ but also directly backward through the interpolation formula into the offset-prediction layer, guiding the sampling grid to gradually learn to "fit" the true edge contours of objects during training.
+
+![Sampling comparison between standard convolution and deformable convolution (original DCNv2 figure): the standard convolution on the left uses a fixed 3×3 sampling grid at every output position, while in the deformable convolution on the right the sampling points, adjusted by the offsets $\Delta p_k$, conform to the respective shapes of the two targets (a doe and a fawn)](/img/dl_img/cnn/deformable-conv-sampling.png)
+
+### Comparing Them with Standard Convolution in a Single Formula
+
+Placing standard convolution, dilated convolution, and deformable convolution under the same abstract formula makes the structural essence of their evolution directly visible:
+
+$$Y(p_0) = \sum_{k=1}^{K^2} W_k \cdot X\big( \mathcal{P}(p_0, k) \big)$$
+
+The key difference between the different convolution structures lies entirely in the definition mechanism of their addressing function $\mathcal{P}(p_0, k)$:
+
+| Convolution type | Sampling addressing map $\mathcal{P}(p_0, k)$ | Grid geometry | Main cost and engineering constraint |
+| --- | --- | --- | --- |
+| Standard convolution | $p_0 + p_k$ | Tight local regular square lattice | Field-of-view growth relies on deep stacking, easily losing sensitivity to geometric deformation |
+| Dilated convolution | $p_0 + d \cdot p_k$ | Sparse regular square lattice | No extra computation is required, but multi-layer stacking can introduce gridding artifacts |
+| Deformable convolution | $p_0 + p_k + \Delta p_k$ | Data-adaptive irregular continuous lattice | Requires an extra offset-prediction branch and the overhead of unaligned memory interpolation access |
+
+From standard convolution to dilated convolution, the network unbinds the relation between "receptive field span" and "kernel parameter count"; from dilated convolution to deformable convolution, the network further unbinds the relation between "sampling lattice geometry" and "the discrete rectangular Cartesian grid".
+
+The convolutional layer is no longer merely a signal filtering operator in modern visual computation. It has evolved into a multidimensional spatial feature transformer that balances local inductive priors with dynamic adaptive deformation capability.

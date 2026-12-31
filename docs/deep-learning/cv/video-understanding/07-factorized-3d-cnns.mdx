@@ -1,0 +1,218 @@
+---
+sidebar_position: 8
+title: "Spatio-Temporal Factorization: P3D, R(2+1)D, and S3D"
+description: "Systematic comparison of spatio-temporal factorization and channel separation across P3D, R(2+1)D, S3D, and CSN."
+---
+
+# 3D CNN Video Understanding Series (2) — Spatio-Temporal Factorization: P3D, R(2+1)D, and S3D
+
+> Series: 3D CNN Video Understanding Series (2) — Spatio-Temporal Factorization
+> Original Papers: Qiu et al. (P3D, ICCV 2017) | Tran et al. (R(2+1)D, CVPR 2018) | Xie et al. (S3D, ECCV 2018) | Tran et al. (CSN, ICCV 2019)
+> Links: [P3D](https://arxiv.org/abs/1711.10305) | [R(2+1)D](https://arxiv.org/abs/1711.11248) | [S3D](https://arxiv.org/abs/1712.04851) | [CSN](https://arxiv.org/abs/1904.02811) | Code: [facebookresearch/R2Plus1D](https://github.com/facebookresearch/R2Plus1D) | [facebookresearch/VMZ](https://github.com/facebookresearch/VMZ)
+> Previous: [I3D: The Starting Point of Inflation](./i3d) | Next: [SlowFast: Dual-Rate Spatio-Temporal Decoupling](./slowfast)
+
+In [I3D](./i3d), deep 3D convolutions inherited ImageNet priors via the static video fixed point and established the ceiling of dense spatio-temporal modeling on Kinetics. The cost of full 3D convolution is steep: a $k \times k \times k$ kernel increases parameters and FLOPs linearly with temporal span $k$, triggering high memory use in early high-resolution stages and overfitting risk on limited datasets.
+
+This raises a structural question: must spatial appearance and temporal motion be extracted inside a single tightly coupled 3D cube?
+
+In 2D CNN history—from Inception's asymmetric convolutions to MobileNet's depthwise separable convolutions—factorization both cuts compute and often improves generalization. The 3D analogue is **Spatio-Temporal Factorization**: decomposing a $k \times k \times k$ convolution into a $1 \times k \times k$ spatial convolution and a $k \times 1 \times 1$ temporal convolution.
+
+From P3D (2017), R(2+1)D and S3D (2018), to CSN (2019), four works answer a sequence of progressive questions:
+1. How should spatial and temporal convolutions be wired together?
+2. Where does the accuracy gain over full 3D actually come from?
+3. Should 3D temporal convolutions sit in shallow or deep layers?
+4. When both space-time and channels are decoupled, what preserves representational capacity?
+
+This article derives each formulation mathematically and audits the key empirical claims.
+
+## Factorization Formulations
+
+Let the input tensor be $\mathbf{X} \in \mathbb{R}^{C_{in} \times T \times H \times W}$ and the output tensor be $\mathbf{Y} \in \mathbb{R}^{C_{out} \times T \times H \times W}$. For a standard $k \times k \times k$ 3D convolution (typically $k=3$) with $N_{i-1}$ input channels and $N_i$ output channels, ignoring bias, the parameter count is:
+
+$$
+\text{Params}_{\text{3D}} = N_{i-1} \cdot N_i \cdot k^3 \tag{1}
+$$
+
+Spatio-temporal factorization decomposes this mapping into two low-dimensional operators:
+1. **Pure spatial convolution ($\mathbf{S}$)**: kernel size $1 \times k \times k$, aggregating local features on the $H \times W$ plane.
+2. **Pure temporal convolution ($\mathbf{T}$)**: kernel size $k \times 1 \times 1$, aggregating frame context along the $T$ axis.
+
+Depending on how $\mathbf{S}$ and $\mathbf{T}$ are connected inside a residual block, P3D (*Pseudo-3D Residual Networks*) defines three topologies:
+
+$$
+\begin{aligned}
+\text{P3D-A} \quad (\text{Series}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{T}(\mathbf{S}(\mathbf{x}_t)) \\
+\text{P3D-B} \quad (\text{Parallel}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{S}(\mathbf{x}_t) + \mathbf{T}(\mathbf{x}_t) \\
+\text{P3D-C} \quad (\text{Hybrid}): & \quad \mathbf{x}_{t+1} = \mathbf{x}_t + \mathbf{S}(\mathbf{x}_t) + \mathbf{T}(\mathbf{S}(\mathbf{x}_t))
+\end{aligned} \tag{2}
+$$
+
+At the operator level, P3D-A computes $\mathbf{I} + \mathbf{T} \cdot \mathbf{S}$; P3D-B computes $\mathbf{I} + \mathbf{S} + \mathbf{T}$; and P3D-C adds a temporal branch on top of the spatial output, computing $\mathbf{I} + \mathbf{S} + \mathbf{T} \cdot \mathbf{S}$. Figure 2 from the P3D paper below compares all three topologies.
+
+<div style={{display: 'flex', gap: '12px', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1a.png" style={{width: '100%', height: 'auto'}} /><div>P3D-A Series</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1b.png" style={{width: '100%', height: 'auto'}} /><div>P3D-B Parallel</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1711.10305/assets/fig1c.png" style={{width: '100%', height: 'auto'}} /><div>P3D-C Hybrid</div></div>
+</div>
+
+P3D interleaves P3D-A, P3D-B, and P3D-C throughout a ResNet backbone, arguing that *structural diversity* strengthens feature learning.
+
+:::note[Evidence Audit 1 — P3D Structural Diversity]
+On UCF-101, the ResNet-50 baseline scores 80.8%, pure P3D-A scores 83.7%, pure P3D-B scores 82.8%, pure P3D-C scores 83.0%, and the interleaved mix scores 84.2%. The mixed network beats pure P3D-A by only 0.5 percentage points without multi-seed variance reporting—within typical experimental noise. Factorization itself clearly works, whereas "structural diversity" is not established as a general design rule.
+:::
+
+## Parameter Matching and Doubled Nonlinearity
+
+P3D fixes the intermediate channel count directly, shrinking total parameters to roughly one third of a standard 3D CNN. R(2+1)D (Tran et al., CVPR 2018) asks a cleaner controlled question: **if parameter counts are matched exactly before and after factorization, does splitting still help?**
+
+Decompose a standard $N_{i-1} \times t \times d \times d$ 3D convolution into $M_i$ spatial kernels of shape $N_{i-1} \times 1 \times d \times d$, followed by $N_i$ temporal kernels of shape $M_i \times t \times 1 \times 1$. Setting the total parameter counts equal gives:
+
+$$
+N_{i-1} \cdot M_i \cdot (1 \cdot d \cdot d) + M_i \cdot N_i \cdot (t \cdot 1 \cdot 1) = N_{i-1} \cdot N_i \cdot (t \cdot d \cdot d) \tag{3}
+$$
+
+Solving for the intermediate subspace dimension $M_i$:
+
+$$
+M_i = \left\lfloor \frac{N_{i-1} \cdot N_i \cdot t \cdot d^2}{N_{i-1} \cdot d^2 + N_i \cdot t} \right\rfloor \tag{4}
+$$
+
+For the typical configuration $d=3, t=3$:
+
+$$
+M_i = \left\lfloor \frac{9 \cdot N_{i-1} N_i}{9 N_{i-1} + 3 N_i} \right\rfloor = \left\lfloor \frac{3 \cdot N_{i-1} N_i}{3 N_{i-1} + N_i} \right\rfloor \tag{5}
+$$
+
+When input and output channels match ($N_{i-1} = N_i = N$), $M_i \approx \frac{3}{4} N$.
+
+Matching parameters produces a critical structural byproduct: **doubled nonlinear activations**. A standard 3D convolution is followed by one BN + ReLU pair. An R(2+1)D block inserts an extra $\text{BN} + \text{ReLU}$ between the spatial and temporal convolutions, doubling the number of nonlinear mappings at the same parameter count and comparable FLOPs. The diagram below contrasts a standard $t \times d \times d$ 3D residual block (left) against its factorized R(2+1)D counterpart (right), redrawn from the decomposition in Figure 2 of the paper.
+
+![R(2+1)D residual block comparison](/img/cv_img/video-understanding/r21d-block.png)
+
+On Kinetics-400 (18-layer ResNet trained from scratch), R(2+1)D reaches 54.2% Top-1, surpassing standard 3D (51.6%) and 2D (49.5%). On Sports-1M, a homogeneous 34-layer R(2+1)D (57.0%) beats the heterogeneous 152-layer P3D (47.9%) by 9.1 percentage points.
+
+:::note[Evidence Audit 2 — Optimization vs. Nonlinearity]
+R(2+1)D reports lower training and test error simultaneously and attributes the gain to easier optimization after factorization. However, the paper does not run an ablation removing the intermediate ReLU. Consequently, the gain should be attributed jointly to doubled nonlinearity and improved optimization rather than optimization alone.
+:::
+
+## Top-Heavy Design and Temporal Sensitivity
+
+Once factorization is validated, another question follows: **do all layers in a deep network need 3D temporal convolutions?**
+
+S3D (*Separable 3D*, Xie et al., ECCV 2018) tests this systematically via two progressive inflation schedules:
+1. **Bottom-heavy**: convert 2D convolutions to 3D (or separable 3D) from the bottom (shallow) layers upward.
+2. **Top-heavy**: convert 2D convolutions to 3D (or separable 3D) from the top (deep) layers downward.
+
+Figure 1 from the S3D paper below illustrates I2D, I3D, Bottom-heavy I3D, and Top-heavy I3D.
+
+![I2D, I3D, Bottom-heavy, and Top-heavy backbones](https://arxiv.org/html/1712.04851v2/figures/teaser_2.png)
+
+S3D further factorizes the joint 3D convolutions inside Inception blocks into $1 \times k \times k$ spatial followed by $k_t \times 1 \times 1$ temporal convolutions, as compared below.
+
+<div style={{display: 'flex', gap: '12px', alignItems: 'flex-start', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1712.04851/assets/inc_block_3d.svg" style={{width: '100%', height: 'auto'}} /><div>Standard 3D Inception</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://ar5iv.labs.arxiv.org/html/1712.04851/assets/sep_inc_block.svg" style={{width: '100%', height: 'auto'}} /><div>Separable Inception</div></div>
+</div>
+
+On accuracy-versus-FLOPs curves, top-heavy configurations consistently dominate bottom-heavy ones under fixed compute budgets. Figure 4 from the original paper below plots Mini-Kinetics-200 (left) and Something-Something (right), with solid lines for top-heavy, dashed lines for bottom-heavy, and orange for separable variants.
+
+<div style={{display: 'flex', gap: '12px', maxWidth: '840px', margin: '0 auto'}}>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://arxiv.org/html/1712.04851v2/figures/acc_flops.png" style={{width: '100%', height: 'auto'}} /><div>Mini-Kinetics-200</div></div>
+<div style={{flex: '1', textAlign: 'center'}}><img src="https://arxiv.org/html/1712.04851v2/figures/acc-flops-SS.png" style={{width: '100%', height: 'auto'}} /><div>Something-Something</div></div>
+</div>
+
+Temporal kernel weight distributions explain why. After training, non-center temporal slice weights in shallow layers cluster tightly near zero; only in deep layers does weight variance spread significantly across temporal offsets (Figure 5 below).
+
+![Temporal slice weight distributions across I3D layers](https://arxiv.org/html/1712.04851v2/figures/weight_stats.png)
+
+Shallow layers extract edges, colors, and low-level textures where small receptive fields turn inter-frame differences into high-frequency noise. Only in deep layers do abstract semantic features align meaningfully across frames. Spending 3D compute in shallow layers is therefore inefficient.
+
+S3D reinforces this with a **Time Arrow** diagnostic, reversing video frame order at test time:
+
+$$
+\begin{array}{l|c|c|c}
+\hline
+\text{Dataset} & \text{Forward (\%)} & \text{Reversed (\%)} & \text{Change} \\
+\hline
+\text{Kinetics-400} & 71.1 & 71.1 & 0.0 \\
+\text{Something-Something V1} & 45.8 & 15.2 & -30.6 \\
+\hline
+\end{array}
+$$
+
+On Kinetics-400, reversing playback has zero impact (71.1% forward and reversed), indicating that appearance dominates Kinetics classification. On Something-Something V1, reversing playback collapses accuracy from 45.8% to 15.2%. Benchmarks evaluating temporal reasoning must therefore distinguish appearance-heavy from motion-heavy datasets.
+
+:::note[Evidence Audit 3 — Branch Coverage in S3D]
+During S3D's ablations, temporal modeling inside Inception blocks was also extended from a subset of branches to all branches, raising accuracy from 78.4% to 78.9%. Because this change is only briefly noted, roughly 0.5 percentage points of S3D's reported gain stem from expanded branch coverage rather than pure factorization.
+:::
+
+## Channel Separation and Channel Interactions
+
+CSN (*Channel-Separated Networks*, Tran et al., ICCV 2019) pushes factorization one step further: **should cross-channel interactions and spatio-temporal neighborhood interactions also be completely separated?**
+
+A standard 3D convolution mixes two distinct operations:
+1. **Local spatio-temporal feature extraction** within channels.
+2. **Cross-channel information fusion** across channels.
+
+CSN imposes a strict architectural constraint: beyond the first layer, every convolution must be one of two types:
+- **$1 \times 1 \times 1$ pointwise convolution** ($C_{in} \cdot C_{out}$ parameters): handles cross-channel fusion only.
+- **$k \times k \times k$ depthwise 3D convolution** ($C \cdot k^3$ parameters): extracts spatio-temporal features independently per channel.
+
+To quantify mixing capacity, CSN defines **Channel Interactions** for a convolution with $G$ groups:
+
+$$
+\mathcal{I} = C_{out} \cdot \binom{C_{in}/G}{2} = C_{out} \cdot \frac{\frac{C_{in}}{G} \left( \frac{C_{in}}{G} - 1 \right)}{2} \tag{6}
+$$
+
+For depthwise convolution ($G = C_{in}$), $\frac{C_{in}}{G} = 1$, giving $\mathcal{I} = 0$ (complete channel decoupling).
+
+CSN constructs two bottleneck variants (Figure 2 below):
+- **Interaction-Reduced CSN (ir-CSN)**: replaces the dense $3 \times 3 \times 3$ convolution with a depthwise $3 \times 3 \times 3$ convolution, reducing total interactions.
+- **Interaction-Preserved CSN (ip-CSN)**: uses a depthwise $3 \times 3 \times 3$ convolution while widening the surrounding $1 \times 1 \times 1$ pointwise convolutions to restore $\mathcal{I}$ to the standard ResNeXt baseline.
+
+![Standard vs. channel-separated bottleneck blocks](https://arxiv.org/html/1904.02811v4/factorized_models.png)
+
+Ablations show a clear depth effect: at 26 layers, ir-CSN drops 2.9% below baseline while ip-CSN drops only 0.7%. At 50 and 101 layers, however, both ir-CSN and ip-CSN surpass the dense 3D baseline by 0.9% and 1.4%, respectively.
+
+Training curves reveal the mechanism (Figure 5 below): under identical optimization settings, ip-CSN exhibits *higher* training error than dense 3D ResNet-101, yet *higher* validation accuracy. Unlike R(2+1)D's simultaneous train/test drop, CSN's gain comes from **structural regularization**—suppressing redundant dense interactions to prevent overfitting in deep 3D networks.
+
+![Training error curves on 101-layer CSN vs. baseline](https://arxiv.org/html/1904.02811v4/training_curve_csn101.png)
+
+CSN also identifies a factorization boundary: further splitting the depthwise 3D convolution into depthwise 2D spatial plus depthwise 1D temporal reduces accuracy by 0.6%. Space-time and channel dimensions cannot be indefinitely factored together; Eq. (6)'s channel interaction count sets the floor for expressive power.
+
+## Experiments and Analysis
+
+The table below summarizes representative RGB results on Kinetics-400 validation:
+
+$$
+\begin{array}{l|c|c|c|c}
+\hline
+\text{Model} & \text{Depth} & \text{Params (M)} & \text{GFLOPs} & \text{Top-1 (\%)} \\
+\hline
+\text{I3D (Inception-v1)} & \text{22 layers} & 12.1 & 107.9 & 71.1 \\
+\text{S3D-G} & \text{22 layers} & 8.8 & 66.4 & 72.2 \\
+\text{R(2+1)D (from scratch)} & \text{34 layers} & 63.8 & 152.4 & 72.0 \\
+\text{ip-CSN-152 (Sports-1M pretrained)} & \text{152 layers} & 32.8 & 108.8 & \mathbf{79.2} \\
+\hline
+\end{array}
+$$
+
+Three conclusions emerge:
+1. **S3D-G delivers a strict Pareto improvement over I3D**: cutting parameters by 27% and FLOPs by nearly 40% while improving Top-1 from 71.1% to 72.2%, confirming shallow 3D redundancy.
+2. **Homogeneous factorization outperforms heterogeneous mixing**: on Sports-1M, 34-layer R(2+1)D (57.0%) and 152-layer CSN (75.5%) decisively outperform 152-layer P3D (47.9%).
+3. **CSN defines the scaling ceiling of factorized 3D CNNs**: 152-layer ip-CSN achieves 79.2% Top-1 at roughly the same FLOPs as I3D, driven by strong structural regularization.
+
+## Summary
+
+Four works on spatio-temporal factorization distill to three core takeaways:
+
+1. **Factorization works**: splitting $k \times k \times k$ into $1 \times k \times k$ plus $k \times 1 \times 1$ lowers compute and, at matched parameter counts, doubles nonlinear activations for stronger representation.
+2. **Top-heavy allocation**: keeping shallow layers 2D and placing separable 3D convolutions in deep layers optimizes compute against semantic abstraction.
+3. **Channel interactions set the floor**: decoupling channels regularizes deep 3D networks effectively, but over-factorization degrades accuracy unless Eq. (6)'s interaction budget is maintained.
+
+Across the 3D CNN video understanding series:
+- [I3D](./i3d) sets the inflation and pretraining baseline.
+- [Spatio-Temporal Factorization (P3D / R(2+1)D / S3D / CSN)](./factorized-3d-cnns) establishes decoupling and top-heavy allocation.
+- [SlowFast](./slowfast) breaks out of uniform sampling with dual-rate pathways.
+- [X3D](./x3d) optimizes multi-axis scaling for peak compute efficiency.
+- [MoViNet](./movinet) enables real-time mobile deployment via causal convolutions and streaming buffers.

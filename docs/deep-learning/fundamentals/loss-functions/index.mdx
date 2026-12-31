@@ -1,0 +1,145 @@
+---
+sidebar_position: 1
+title: "From Conditional Statistics to Redesigning Risk"
+description: "Loss functions as selectors of conditional statistics, and how real tasks force a redesign of the risk itself."
+---
+
+# From Conditional Statistics to Redesigning Risk
+
+In deep-learning practice, choosing a loss often looks automatic: continuous regression calls mean squared error (MSE), discrete classification uses cross-entropy, and semantic segmentation defaults to pixel-wise cross-entropy or Dice. Mainstream frameworks expose these operators as one-line APIs.
+
+A loss is not only the operator that produces gradients for backpropagation. Statistically, it is a **decision rule** that ties the task objective to the data distribution. The central question is: under ideal convergence—sufficient model capacity and enough training samples—which mathematical feature of an objectively uncertain data distribution does minimizing that loss pin the model's optimal prediction to?
+
+## Static view: expected risk and conditional statistics
+
+Under standard supervised learning, the objective is to minimize expected risk on the true population distribution:
+
+$$
+R(f) = \mathbb{E}_{(X,Y)}\left[\ell(f(X), Y)\right]
+$$
+
+Here $\ell$ is the loss, $f$ is the predictor, and pairs $(X, Y)$ follow the true joint $P(X, Y)$. The true distribution is rarely available in closed form, so finite-sample empirical means stand in for the population expectation. Theoretical analysis still takes that population expected risk as the reference.
+
+Setting aside architecture (depth, attention, parameter count) and treating the model as a nonparametric map with enough capacity, the question shifts from “what should the weights be” to “at each input $X = x$, what output is optimal.”
+
+By the law of total expectation, expected risk on the joint factors into a double integral over the marginal and the conditional:
+
+$$
+\mathbb{E}_{(X,Y)} \left[ \ell(f(X), Y) \right] = \mathbb{E}_{X} \left[ \mathbb{E}_{Y \mid X} \left[ \ell(f(X), Y) \mid X \right] \right]
+$$
+
+The outer expectation weights by the marginal density of $X$. The integrand at each $x$ does not constrain the integrand at any other $x$. With unrestricted capacity, the value at $x_1$ is independent of the value at $x_2$. Global minimization of the integral is therefore equivalent to minimizing the inner conditional expected loss at almost every $x$.
+
+That strictly decouples global function optimization into pointwise local decisions. At any fixed $X = x$, the optimal prediction action $a^\star(x)$ satisfies:
+
+$$
+a^\star(x) = \arg\min_a \mathbb{E}_{Y \mid X=x} \left[ \ell(a, Y) \mid X=x \right]
+$$
+
+The scalar or vector $a$ is the prediction action at input $x$. The decoupling states the static nature of a loss:
+
+1. **Objective uncertainty.** Even with identical features $x$, unobserved variables, measurement noise, or inherent physical randomness make the target $Y$ a conditional distribution $P(Y \mid X=x)$, not a single number.
+2. **Point prediction as a decision.** Deployment typically emits one point prediction $a$. The inner expectation $\mathbb{E}_{Y \mid X=x}[\ell(a, Y) \mid X=x]$ is the average penalty, on the scale of $\ell$, incurred by emitting $a$ against every label the world might produce.
+3. **Statistic selection.** How $\ell$ curves as a function of the error $(a - Y)$ determines the mathematical character of the minimizer $a^\star(x)$.
+
+A minimal numerical example: under a fixed input, ten right-skewed observations $\{ 2.0,\, 3.5,\, 4.5,\, 6.0,\, 7.0,\, 8.0,\, 9.0,\, 11.0,\, 13.0,\, 16.0 \}$. After convergence, which number does the model emit?
+
+- **Mean squared error (MSE)** places the minimizer at the **mean 8.0**.
+- **Mean absolute error (MAE)** avoids pull from the right-hand large values and settles at the **median 7.5**.
+- **75% quantile loss**, with asymmetric penalties, moves the prediction up to the high quantile **11.0**.
+
+Under ideal convergence, the learned output is not determined by the data alone; it is determined by the mathematical form of the loss. Statically, a loss is a **statistic selector** on the conditional distribution.
+
+## Dynamic view: chain rule and influence functions
+
+The static first-order condition gives the theoretical landing point at ideal convergence. Real training uses iterative gradient methods. Whether the optimizer reaches that point depends on the dynamics of backpropagation.
+
+For a network $f_w(x)$ parameterized by $w$, the gradient of $\ell(f_w(x), y)$ with respect to $w$ expands by the chain rule:
+
+$$
+\frac{\partial \ell}{\partial w} = \frac{\partial \ell}{\partial a} \cdot \frac{\partial a}{\partial w}
+$$
+
+where $a = f_w(x)$ is the forward prediction action. The chain rule splits gradient generation into two factors:
+
+- $\frac{\partial a}{\partial w} = \nabla_w f_w(x)$ is the Jacobian (or gradient) of the action with respect to parameters. It is fixed by the forward graph and backbone and does not depend on the loss.
+- $\frac{\partial \ell}{\partial a}$ is the first partial of the loss with respect to the action $a$ (a gradient vector for multi-dimensional actions). It is entirely determined by the loss.
+
+In robust statistics, this first derivative $\frac{\partial \ell}{\partial a}$ measures the pull a single sample exerts on the predicted action: it plays the role of an **influence function**.
+
+The decomposition yields a core fact: **all dynamic control that a loss exerts on parameter updates is concentrated in $\frac{\partial \ell}{\partial a}$.**
+
+An important special case is **residual loss**: when the loss depends on the label only through the prediction error $a - y$, it can be written as a real function $\rho(r) = \ell(a, y)$ of the scalar residual $r = a - y$. The action derivative then collapses to:
+
+$$
+\frac{\partial \ell}{\partial a} = \rho'(a - y) = \rho'(r)
+$$
+
+The continuous regression family in the first article (squared error, absolute error, Huber, and related losses) belongs to this special case; that article develops this reduced form. Under residual form:
+
+- If $\rho'(r)$ diverges with the residual (squared error: $\rho'(r) = r$), large-error samples and outliers dominate the absolute share of the parameter gradient.
+- If $\rho'(r)$ is bounded or constant at large residuals (absolute error: $\rho'(r) = \operatorname{sgn}(r)$), extreme outliers have their influence truncated.
+- If $\rho'(r)$ recedes at large residuals (re-descending or saturating losses), the model can ignore hard noise far from the decision region.
+
+In non-residual settings (for example, the action derivative of cross-entropy on logits, $p_k - y_k$, in classification, and the geometric surrogates and structured losses later in the series), the loss is not a function of an i.i.d. residual. Gradient dynamics are then analyzed directly through the general form $\frac{\partial \ell}{\partial a}$.
+
+## Evaluation metrics and surrogate losses
+
+A recurring question in model development: if the business metric is accuracy, IoU, or NDCG, why not train on that metric instead of inventing another loss?
+
+The split comes from two technical constraints:
+
+1. **Limits of numerical optimization.** Gradient methods require a differentiable objective, or at least a nonzero subgradient almost everywhere. Accuracy depends on a hard threshold, IoU on discrete set cardinality, ranking on non-continuous comparisons. Derivatives of such step functions are zero almost everywhere and undefined at jumps; gradient descent cannot produce a useful update direction.
+2. **Continuous guidance of error dynamics.** Differentiable surrogates (cross-entropy, Dice relaxations, contrastive objectives) not only supply gradients; through the curvature of the influence function they provide smooth dynamical traction on the prediction throughout output space.
+
+A core way to understand a loss is therefore to ask how it acts as a continuous surrogate for a discrete business metric.
+
+## Five dimensions for examining a loss
+
+This series does not stop at tuning lore or a catalogue of formulas. Each loss is decomposed along five related dimensions:
+
+1. **Mathematical form of the output.** Does the model emit a continuous scalar, a distribution on a probability simplex, a 2D probability field, a discrete variable-length sequence, or an unordered set? The structure of the output space constrains the form a loss can take.
+2. **Theoretical extremum under the conditional.** At a given $X=x$, if optimization reaches ideal convergence, what mathematical object is the globally minimizing action $a^\star$? That object is the theoretical meaning of the model's output.
+3. **Theoretical origin of the objective.** Does the formula come from maximum likelihood under a Gaussian or Bernoulli assumption, an asymmetric utility in Bayesian decision theory, a continuous relaxation of a discrete set metric, or an algebraic approximation to an intractable distributional divergence?
+4. **Gradient dynamics and influence allocation.** What is the shape of the first derivative with respect to the action $a$ (specialized to $\rho'(r)$ for residual losses)? That derivative determines each sample's share of the update, and therefore training dynamics and noise robustness.
+5. **Composition in multi-objective systems.** When the loss is one term in a composite objective, does the algebraic sum come from log-factorization of a joint likelihood, MAP with a prior, or empirical scalarization in multi-objective optimization? Do the terms' gradients conflict in backpropagation?
+
+The first three dimensions fix the static optimum and its mathematical origin. The fourth governs parameter-update dynamics. The fifth explains coordination when several objectives share a system. These five dimensions are the series' common toolkit.
+
+## Series structure and chapter plan
+
+The series splits into two parts, ordered by mathematical abstraction and by the assumptions that still hold.
+
+### Part I: statistic selectors on the conditional distribution
+
+Every task in Part I satisfies the classical hypotheses of pointwise independence, a known distributional family, and single-objective alignment. The loss then simply selects a statistic on the local conditional $P(Y \mid X=x)$:
+
+- In continuous regression, the first-order stationarity condition pins the optimal action to a conditional mean, median, or quantile.
+- In discrete classification, the optimum of cross-entropy is the true conditional posterior (probability calibration), while hinge-type losses abandon probability estimates and only build geometric margin on either side of a separating hyperplane.
+
+### Part II: redesigning the risk under real tasks
+
+The ideal hypotheses of Part I fail in complex tasks, in turn:
+
+1. **Metrics that are not pointwise additive.** In segmentation and localization, Dice or IoU is computed on overlap of whole predicted and true regions. The metric is non-differentiable and cannot be written as a simple sum over independent pixels.
+2. **Severely skewed sample distributions.** In one-stage detection or extreme long-tail settings, positive/negative ratios are lopsided. A badly imbalanced prior lets a flood of uninformative easy-background gradients drown the few critical foreground samples.
+3. **No direct input–output correspondence.** In speech transcription, handwriting recognition, or unordered detection, predicted and labeled sequences differ in length, or predicted boxes and ground-truth boxes have no preset order, so pointwise comparison is unavailable.
+4. **Classes that cannot be enumerated.** In face recognition, retrieval, and self-supervised representation learning, the class set is huge and open. Supervision becomes relative distances or similarities between pairs.
+5. **The target is the data distribution itself.** In generative modeling the goal is to match a high-dimensional data distribution. The true density cannot be written, the marginal likelihood integral is intractable, and the partition function may be uncomputable.
+6. **Several tasks share one network.** Modern systems (multi-task detectors) emit class, box, and mask together. Objectives of different units are hard to weight, and parameter gradients conflict in backpropagation.
+
+When those premises break, selecting a statistic on an isolated conditional is no longer the right analysis. Loss design turns to **redesigning the risk itself**: continuous surrogates that smooth discrete set metrics; hard/easy reweighting that explicitly reshapes the effective sample distribution; dynamic programming or bipartite matching that marginalizes latent alignments; triplet or contrastive objectives that constrain relative geometry; variational evidence lower bounds or adversarial discriminators that compare implicit distributions; and gradient projection and scalarization on multi-task surfaces.
+
+## Task and loss map for the series
+
+| Article | Task form (input and output) | Core tension / why the default loss fails | Representative losses |
+| :--- | :--- | :--- | :--- |
+| [Regression](./regression) | Continuous scalar / vector prediction ($\mathbb{R}^d \to \mathbb{R}^k$) | Outlier contamination, asymmetric penalties, asymmetric conditionals | MSE, MAE, Huber, quantile loss |
+| [Classification](./classification) | Discrete class assignment ($\mathbb{R}^d \to \Delta^C$) | Uncalibrated probabilities (overconfidence); hard labels drop inter-class similarity | Cross-entropy, label smoothing, knowledge distillation, hinge |
+| [Geometric surrogates](./geometric-surrogates) | Region masks, boxes, contour topology (dense maps / discrete coordinates) | Metrics (Dice/IoU) depend on discrete thresholds and are non-differentiable; flat regions yield vanishing gradients | Soft Dice, IoU / GIoU / DIoU / CIoU, boundary loss |
+| [Reweighting](./reweighting) | Extreme imbalance / dense candidate screening | Majority and easy samples dominate the global gradient, drowning rare classes and hard samples | Weighted cross-entropy, Focal Loss, class-balanced loss, OHEM |
+| [Structured output](./structured-output) | Variable-length sequence alignment, unordered set detection (time / sets) | Predicted and true sequences differ in length, or boxes have no fixed permutation | CTC, Hungarian matching (DETR) |
+| [Relational](./relational) | Embedding projection, metric retrieval, listwise ranking ($\mathbb{R}^d \to \mathbb{R}^p$) | Open-set classes with no fixed head, or relative distances / list ranking quality | Contrastive, triplet, InfoNCE, RankNet |
+| [Likelihood and latents](./likelihood-latent) | Continuous density estimation, generation (explicit likelihood path) | Marginal $p(x) = \int p(x,z)\,dz$ is an intractable high-dimensional integral | Negative log-likelihood (NLL), VAE (ELBO) |
+| [Implicit distributions](./implicit-distributions) | High-dimensional manifold matching (implicit generation / vector-field path) | Likelihood unwritable or curse of dimensionality; match distributions or score fields directly | WGAN-GP, score matching, flow matching |
+| [Composition](./composition) | Multi-task multi-output ($\mathcal{L}_{\text{total}} = \sum \lambda_i \mathcal{L}_i$) | Scale imbalance, conflicting gradient directions, dynamic competition | Uncertainty weighting, GradNorm, PCGrad, Nash-MTL |

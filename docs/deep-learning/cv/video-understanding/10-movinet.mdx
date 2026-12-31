@@ -1,0 +1,369 @@
+---
+sidebar_position: 11
+title: "MoViNet: Streaming Spatiotemporal Architectures for Mobile"
+description: "MoViNets: Combining NAS, causal convolutions, and Stream Buffers for low-memory long-video and online inference."
+---
+
+# 3D CNN Video Understanding (Part 5) — MoViNet: Streaming Spatiotemporal Architectures for Mobile
+
+> Series: 3D CNN Video Understanding (Part 5) — MoViNet
+> Paper: Kondratyuk et al. MoViNets: Mobile Video Networks for Efficient Video Recognition, CVPR 2021
+> Links: [arXiv:2103.11511](https://arxiv.org/abs/2103.11511) | Code: [tensorflow/models/movinet](https://github.com/tensorflow/models/tree/master/official/projects/movinet)
+> Previous: [X3D: Minimalist Efficient Spatiotemporal Scaling](./x3d) | Start: [I3D: The Inflation Starting Point](./i3d)
+
+Deploying 3D CNNs on mobile or embedded edge devices has long been a major engineering challenge. Discussions of lightweight models typically focus on FLOPs and parameter count, yet the true physical bottleneck in edge deployment is peak memory growing linearly with input video length.
+
+The standard workaround for fitting long videos into bounded memory is multi-clip evaluation: slice the full video into overlapping short clips, run the 3D CNN independently on each clip, and average the output class probabilities. This reduces per-pass memory to the clip scale, but introduces two severe penalties: it severs the temporal receptive field at clip boundaries, preventing deep features from spanning the full sequence, and it repeatedly loads and convolves overlapping frames, wasting substantial compute.
+
+Google's MoViNet (Mobile Video Networks, CVPR 2021) addresses this bottleneck directly. While the paper packages Neural Architecture Search (NAS), Stream Buffers, and Temporal Ensembles together, the most durable contribution of MoViNet is not another lightweight backbone—it is decoupling memory from sequence length via an exact execution-scheduling reorder. Stream Buffer is neither a low-rank approximation, nor lossy feature compression, nor a recurrent neural network (RNN) with an evolving hidden state; mathematically, it executes the exact same 3D convolutional graph in a different order.
+
+This article derives the streaming state buffer and causal operator family from first principles, proves exact equivalence by induction, and audits training truncation and failure boundaries.
+
+## Problem Background
+
+Before deriving the streaming formulation, formalize the memory wall and scheduling trade-offs faced by 3D CNNs on mobile hardware.
+
+Let a continuous video contain $T$ frames at spatial resolution $H \times W$ with $C$ channels. A standard 3D convolution slides a spatiotemporal kernel of size $k \times k_h \times k_w$ (where $k$ is temporal kernel width) over both time and space. In a full-length forward pass over all $T$ frames, layer $\ell$ produces an activation tensor of shape $T_\ell \times C_\ell \times H_\ell \times W_\ell$. Across $L$ convolutional layers, the theoretical activation memory is:
+
+$$
+M_{\text{dense}} = \sum_{\ell=1}^L T_\ell C_\ell H_\ell W_\ell \propto T \sum_{\ell=1}^L C_\ell H_\ell W_\ell
+\tag{1}
+$$
+
+Equation (1) shows that for a fixed architecture, inference memory scales strictly linearly with $T$. For a 10-second, 30 fps video ($T=300$), even a narrow lightweight network can easily exceed several gigabytes of peak intermediate activations—unusable on memory-constrained mobile or edge chips.
+
+Two conventional workarounds dominate:
+
+1. **Multi-clip sliding windows**: Split $T$ frames into $N$ clips of length $T^{\text{clip}}$ (typically overlapping with stride $S < T^{\text{clip}}$). Memory drops to $O(T^{\text{clip}})$, but temporal convolutions see only frames inside the current clip, truncating the receptive field to $T^{\text{clip}}$. Total compute also inflates by roughly $T^{\text{clip}}/S$.
+2. **2D CNNs with temporal shift**: Methods such as TSM (Temporal Shift Module) shift a subset of channels along the time axis before 2D convolutions. Per-frame overhead is low, but temporal modeling is limited to local neighbor exchange, capping accuracy on complex actions.
+
+For the backbone itself, MoViNet adopts the MobileNetV3 inverted bottleneck block: expand channels via a $1\times 1\times 1$ pointwise convolution (expansion factor 2.5 to 3.5), apply a $k \times k_h \times k_w$ 3D depthwise separable convolution, apply channel attention, project back down with a $1\times 1\times 1$ pointwise convolution, and add a residual connection. Stream Buffers attach exclusively to the inputs of depthwise convolutions with temporal kernel width $k > 1$; spatial convolutions and pointwise projections allocate no buffer. The paper omits a standalone diagram of this block; the figure below redraws the data path.
+
+![MoViNet inverted bottleneck block](/img/cv_img/video-understanding/movinet-block.png)
+
+Using TuNAS (one-shot weight-sharing NAS), MoViNet searches over spatiotemporal kernel combinations to produce the A0 through A5 model family.
+
+A critical constraint governs the search space: **temporal downsampling is explicitly prohibited** (all temporal convolutions enforce stride 1, preserving temporal resolution $T$ throughout the network). This is not an arbitrary preference—it is a strict mathematical prerequisite for lossless streaming.
+
+## State Equations
+
+To eliminate linear memory scaling with $T$ without fracturing the temporal receptive field, MoViNet introduces the Stream Buffer mechanism.
+
+Partition the input video into non-overlapping clips $x_1^{\text{clip}}, x_2^{\text{clip}}, \dots, x_m^{\text{clip}}$, each containing $T^{\text{clip}}$ frames. At the input of every layer with a temporal kernel ($k > 1$), maintain a fixed-size feature buffer $B_i$ holding $b$ frames.
+
+When processing clip $i$, the layer computation is completely specified by two equations:
+
+$$
+F_i = f(B_i \oplus x_i^{\text{clip}}) \tag{2}
+$$
+
+$$
+B_{i+1} = (B_i \oplus x_i^{\text{clip}})_{[-b:]} \tag{3}
+$$
+
+where:
+
+- $x_i^{\text{clip}} \in \mathbb{R}^{T^{\text{clip}} \times C \times H \times W}$ is the current clip's input feature tensor at that layer;
+- $B_i \in \mathbb{R}^{b \times C \times H \times W}$ is the buffered input history from the previous step, initialized to all zeros ($B_1 = \mathbf{0}$);
+- $\oplus$ denotes concatenation along the temporal axis, producing an effective input length of $b + T^{\text{clip}}$ frames;
+- $f(\cdot)$ denotes the layer's spatiotemporal convolution operator (using causal valid convolution);
+- $(\cdot)_{[-b:]}$ slices the last $b$ frames along the temporal axis;
+- $F_i \in \mathbb{R}^{T^{\text{clip}} \times C' \times H' \times W'}$ is the output feature tensor for the current clip.
+
+Figure 2 from the original paper contrasts the two paradigms: multi-clip evaluation runs independently over overlapping clips and averages predictions, trapping receptive fields inside each clip; Stream Buffer retains a fixed-size boundary buffer to stitch non-overlapping clips seamlessly forward in time.
+
+![Streaming vs. Multi-clip evaluation comparison](https://arxiv.org/html/2103.11511v2/streaming_eval_horizon.png)
+
+The required buffer length follows a clean rule: **for a single-step causal convolution with temporal kernel width $k$, a buffer length of $b = k - 1$ is both necessary and sufficient**.
+
+For example, with $k=3$, set $b = 3 - 1 = 2$. At step $i$, processing frames $[t, t+1, \dots, t+T^{\text{clip}}-1]$, buffer $B_i$ holds the last two frames of the prior clip: $[t-2, t-1]$. Concatenation yields $[t-2, t-1, t, \dots, t+T^{\text{clip}}-1]$. For the first frame $t$ of the current clip, the required causal context window is exactly $[t-2, t-1, t]$.
+
+If $b < k-1$, the causal receptive field breaks across clip boundaries. If $b > k-1$, extra stored frames fall outside the kernel's window and never affect outputs.
+
+Crucially, Stream Buffers are not placed on every operator. Only temporal aggregation layers ($k > 1$ in 3D depthwise convolutions) maintain a buffer. Purely spatial convolutions ($1\times 3\times 3$, $1\times 5\times 5$) and pointwise projections ($1\times 1\times 1$) perform no cross-frame aggregation and pass data directly through with zero buffer allocation, keeping total buffer memory minimal.
+
+Peak instantaneous inference memory therefore shifts from Equation (1) to:
+
+$$
+M_{\text{stream}} = \sum_{\ell=1}^L (b_\ell + T^{\text{clip}}) C_\ell H_\ell W_\ell
+\tag{4}
+$$
+
+In extreme online streaming ($T^{\text{clip}} = 1$, frame-by-frame input), each buffered layer stores only $b_\ell + 1$ frames (typically 3 to 5 frames). Memory usage is completely decoupled from total video length $T$.
+
+## Exact Reordering
+
+A common misconception is that Stream Buffer approximates long-range context or introduces compression error. In fact, **given causal convolutions and fully causal operators, segmented streaming execution with Stream Buffers is bitwise mathematically equivalent to dense full-sequence execution**.
+
+### Proof by Mathematical Induction
+
+Consider an $L$-layer causal 3D CNN processing a full video sequence $X = [x_1, x_2, \dots, x_T]$.
+
+In **Dense Mode**, feed the entire sequence $X$ at once. Denote the activation of layer $\ell$ at global time step $t$ as $H^{(\ell)}_t$. Because every convolution is causal, the output at time $t$ depends strictly on the preceding layer's activations at time $t$ and earlier:
+
+$$
+H^{(\ell)}_t = \mathcal{K}^{(\ell)} \star \left[ H^{(\ell-1)}_{t-k_\ell+1}, \dots, H^{(\ell-1)}_{t-1}, H^{(\ell-1)}_t \right]
+\tag{5}
+$$
+
+where $\mathcal{K}^{(\ell)}$ is the layer's temporal kernel and boundaries are supplied by causal left zero-padding.
+
+In **Streaming Mode**, split $X$ into non-overlapping clips $x_1^{\text{clip}}, x_2^{\text{clip}}, \dots$ of arbitrary length (including $T^{\text{clip}}=1$). Denote the streamed activation of layer $\ell$ at global time step $t$ as $\tilde{H}^{(\ell)}_t$.
+
+Proceed by double induction on layer depth $\ell$ and time step $t$:
+
+1. **Base case ($\ell=1$, first convolutional layer)**:
+   - For the first clip $x_1^{\text{clip}} = [x_1, \dots, x_{T^{\text{clip}}}]$, initialize $B_1^{(1)} = \mathbf{0} \in \mathbb{R}^{(k_1-1) \times C \times H \times W}$. For $t \le k_1-1$, kernel positions extending left of the clip boundary read zeros from $B_1^{(1)}$—identical to causal left zero-padding at the start of the video in dense mode. For $t > k_1-1$, the kernel window lies entirely within $x_1^{\text{clip}}$. Hence $\tilde{H}^{(1)}_t = H^{(1)}_t$ for all $t$ in clip 1.
+   - At the end of clip 1, Equation (3) updates $B_2^{(1)} = [x_{T^{\text{clip}}-k_1+2}, \dots, x_{T^{\text{clip}}}]$, the exact final $k_1-1$ frames before the boundary.
+   - For clip 2, $x_2^{\text{clip}} = [x_{T^{\text{clip}}+1}, \dots]$, the concatenated input is $B_2^{(1)} \oplus x_2^{\text{clip}}$. Computing the first frame of clip 2 ($t = T^{\text{clip}}+1$) reads the exact $k_1-1$ historical frames from $B_2^{(1)}$, matching dense mode.
+   - By induction across clips, $\tilde{H}^{(1)}_t \equiv H^{(1)}_t$ for all $t \in [1, T]$, and buffer $B_i^{(1)}$ always equals the exact last $k_1-1$ input frames before clip $i$.
+
+2. **Inductive step (assume $\tilde{H}^{(\ell-1)}_t \equiv H^{(\ell-1)}_t$ for all $t$)**:
+   - The Stream Buffer of layer $\ell$ stores the sliding history of outputs from layer $\ell-1$.
+   - On clip $i$, layer $\ell$ receives $B_i^{(\ell)} \oplus \tilde{H}^{(\ell-1)}_{\text{clip}_i}$. By the inductive hypothesis, $\tilde{H}^{(\ell-1)}_{\text{clip}_i}$ matches the corresponding dense slice exactly; by Equation (3), $B_i^{(\ell)}$ holds the exact last $k_\ell-1$ frames from the previous clip, $[H^{(\ell-1)}_{\text{end}-k_\ell+2}, \dots, H^{(\ell-1)}_{\text{end}}]$.
+   - Passing this concatenated tensor through $f(\cdot)$ supplies every required activation $[H^{(\ell-1)}_{t-k_\ell+1}, \dots, H^{(\ell-1)}_t]$ in Equation (5) without alteration.
+   - Therefore $\tilde{H}^{(\ell)}_t \equiv H^{(\ell)}_t$ strictly for all $t$ in clip $i$, and $B_{i+1}^{(\ell)}$ holds the exact last $k_\ell-1$ frames of that layer's output.
+
+By induction, for every layer $\ell \in [1, L]$ and every time step $t \in [1, T]$, streaming and dense full-sequence outputs are strictly identical. $\square$
+
+### Two Key Corollaries
+
+First, **Stream Buffer is purely an execution-scheduling reorder, not an architectural approximation or feature compression**. No information within the receptive field is discarded. This explains why theoretical FLOPs remain essentially unchanged between Base and Stream variants (e.g., MoViNet-A0 increases only from 2.71 GFLOPs to 2.73 GFLOPs, roughly +0.7%, from minor arithmetic such as positional encoding and prefix-sum division).
+
+Second, **initializing $B_1 = \mathbf{0}$ is not a heuristic compromise; it is mathematically identical to causal left zero-padding at the start of a sequence**. Historical activations propagate deterministically across layers without additional attenuation or distortion from clip splitting.
+
+### Weightless Recurrence
+
+This also clarifies the paper's metaphor that MoViNet "accumulates information like an RNN."
+
+In standard recurrent networks (RNN/LSTM/GRU), hidden state $h_t = \sigma(W_h h_{t-1} + W_x x_t)$ carries unbounded long-term memory by **passing the state through a learnable weight matrix $W_h$ at every time step**. That parameterized recurrence forces strictly sequential forward passes and multiplies gradients along time during backpropagation, causing vanishing or exploding gradients.
+
+In MoViNet, the union of all Stream Buffers satisfies an external state-machine signature $S_t = \mathcal{G}(S_{t-1}, x_t)$, yet each buffer stores only raw local input activations for its convolution window. There are no autonomous internal dynamics and no learnable transition matrices across time.
+
+In short, Stream Buffer is a hardware-friendly sliding-window carrier. It delivers an RNN-like streaming interface while retaining the deterministic, local optimization properties of CNNs.
+
+## Causal Operators
+
+If Stream Buffer is mathematically lossless, why does switching from Base to Stream still incur roughly a 1% accuracy drop?
+
+The drop does **not** come from buffering. It comes from enforcing **causality constraints**, which prevent the network from inspecting future frames.
+
+Offline 3D convolutions typically use balanced padding centered at frame $t$, reading both past and future frames across $[t - \lfloor k/2 \rfloor, t + \lfloor k/2 \rfloor]$. Online frame-by-frame inference has no access to future frames. To make the entire computation graph causal, MoViNet modifies three core operators.
+
+### Causal Convolution
+
+For an odd temporal kernel width $k$, standard symmetric padding sets $p_{\text{left}} = p_{\text{right}} = (k-1)/2$, peeking $(k-1)/2$ frames into the future.
+
+Causal convolution shifts all right-side padding to the left and forces right padding to zero. The appendix diagram below compares the temporal receptive fields of standard and causal 3D convolutions.
+
+![Causal vs. standard 3D convolution temporal receptive field](https://arxiv.org/html/2103.11511v2/images/causal_conv.png)
+
+$$
+p_t^{\text{left, causal}} = p_t^{\text{left}} + p_t^{\text{right}} = k - 1 \tag{6}
+$$
+
+$$
+p_t^{\text{right, causal}} = 0 \tag{7}
+$$
+
+Equations (6) and (7) restrict the temporal kernel window to $[t-k+1, t]$, making the receptive field strictly unidirectional over $(0, t]$.
+
+Notably, Appendix C.1 discusses padding formulas for both odd and even kernels. Inspecting MoViNet's search space reveals that TuNAS selects temporal kernel widths strictly from $\{1, 3, 5, 7\}$—all odd. Thus the even-kernel padding formulas are unused in all published models. Moreover, because causalization realigns kernel weights relative to time (the weight formerly centered in the window now aligns with the newest frame), causal convolutions cannot directly reuse pretrained weights from balanced-padding models. (This inference is not explicitly stated in the paper, but it matches the fact that MoViNet trains from scratch.)
+
+### Cumulative Global Average Pooling
+
+At the head of a video classifier, standard Global Average Pooling (GAP) compresses the spatiotemporal tensor after all $T$ frames are available:
+
+$$
+\text{GAP}(X) = \frac{1}{T \cdot H \cdot W} \sum_{t=1}^T \sum_{h=1}^H \sum_{w=1}^W X_{t,h,w}
+\tag{8}
+$$
+
+Global averaging over $T$ is strictly non-causal. To support online streaming output, MoViNet introduces Cumulative Global Average Pooling (CGAP).
+
+Let $\bar{x}_t = \frac{1}{HW}\sum_{h,w} X_{t,h,w} \in \mathbb{R}^C$ be the spatially averaged feature at frame $t$. CGAP rewrites temporal aggregation as a running prefix sum:
+
+$$
+S_t = S_{t-1} + \bar{x}_t \tag{9}
+$$
+
+$$
+\text{CGAP}(X, t) = \frac{1}{t} S_t = \frac{1}{t} \sum_{\tau=1}^t \bar{x}_\tau \tag{10}
+$$
+
+In implementation, CGAP stores only a single $1 \times C$ accumulator $S_t$. Each new frame requires one vector addition and one scalar division by $t$, yielding constant $O(1)$ memory and compute overhead.
+
+### Causal Squeeze-and-Excitation
+
+Standard Squeeze-and-Excitation (SE) applies three steps:
+
+1. **Squeeze**: Global spatiotemporal average pooling compresses $T \times C \times H \times W$ into a $1 \times C$ channel descriptor.
+2. **Excitation**: A two-layer bottleneck MLP ($C \to C/r$ with ReLU, then $C/r \to C$ with Sigmoid) computes dynamic channel gates $\mathbf{g} \in [0, 1]^C$.
+3. **Scale**: Gates broadcast and multiply the original feature map channel-wise.
+
+Implementing causal networks often focuses on convolution padding while overlooking SE. **Global spatiotemporal pooling inside SE is the most subtle causality violator in the network.** In standard SE, the gate applied to frame $t$ is computed by averaging across the entire video—including future frames $t+1 \dots T$—leaking global future context inside every residual block.
+
+MoViNet replaces the Squeeze pooling inside SE with frame-wise CGAP, creating the **CausalSE** operator.
+
+However, raw CGAP introduces an early-frame variance problem: when $t$ is small, the sample mean averages very few frames, so its variance scales inversely with $t$:
+
+$$
+\operatorname{Var}\left( \frac{1}{t} \sum_{\tau=1}^t \bar{x}_\tau \right) = \frac{\sigma^2}{t}
+\tag{11}
+$$
+
+Because the Excitation MLP does not natively know the absolute frame index $t$, large early variance can destabilize training or degrade accuracy.
+
+To stabilize early frames, MoViNet adds a fixed sinusoidal positional encoding to the CGAP output before the MLP. The paper describes using frame index qualitatively without writing the formula; the standard Transformer sinusoidal form expresses it explicitly:
+
+$$
+PE_{(t, 2i)} = \sin\left(\frac{t}{10000^{2i/C}}\right), \quad PE_{(t, 2i+1)} = \cos\left(\frac{t}{10000^{2i/C}}\right)
+\tag{12}
+$$
+
+Explicitly injecting absolute frame index $t$ lets the MLP gauge estimate reliability (e.g., dampening sensitivity when $t$ is small).
+
+An undocumented detail appears in the official open-source implementation: positional encoding is gated by a zero-initialized learnable scalar (ReZero):
+
+$$
+\mathbf{z}_t = \text{CGAP}(X, t) + \alpha \cdot PE_t, \quad \alpha_{\text{init}} = 0
+\tag{13}
+$$
+
+At initialization ($\alpha = 0$), the block matches the baseline without positional encoding, then learns the optimal injection strength during training. In ablations, adding PosEnc consistently recovers +0.5% accuracy.
+
+## Training Mechanism
+
+With streaming forward execution established, examine how MoViNet trains and ensembles models.
+
+### Full Forward, Truncated Backward
+
+Running standard full-length backpropagation over $T$ frames during training would still exhaust GPU memory. MoViNet therefore uses a variant of Truncated Backpropagation Through Time (TBPTT):
+
+1. Partition each $T$-frame training video into clips of length $T^{\text{clip}}$ (typically 8, 16, or 32 frames to saturate GPU matrix engines).
+2. Run clips sequentially forward, passing activations across clip boundaries through Stream Buffers.
+3. Compute loss on the current clip and backpropagate within that clip, accumulating parameter gradients.
+4. **Critical truncation point**: detach gradients at every Stream Buffer so gradients never flow backward into prior clips.
+5. Immediately free the current clip's intermediate activation graph, retaining only constant-size buffers.
+6. After processing all clips and accumulating gradients, apply one optimizer step.
+
+The paper describes this as training with "full $T$-frame context." That statement is half true: **forward propagation genuinely sees full history** because Stream Buffers carry activations losslessly, whereas **backward credit assignment is truncated** strictly to the local $T^{\text{clip}}$ window.
+
+Because Stream Buffers carry no learnable recurrent weights, truncating backward gradients forfeits only ultra-long-range temporal gradients without corrupting forward transport.
+
+### Accounting for Temporal Ensembles
+
+To recover the ~1% accuracy gap between non-causal Base models and causal Stream models, the paper introduces a Temporal Ensemble.
+
+Train two independent streaming models ($M_A$ and $M_B$) with identical architecture, each sampling at half the original frame rate (e.g., two 5 fps models instead of one 10 fps model) offset by 1 frame ($M_A$ takes even frames, $M_B$ takes odd frames). At inference, average their unnormalized logits before Softmax.
+
+Because 3D CNN compute scales linearly with frame count, halving each model's frame rate halves its FLOPs, so combined FLOPs match the single full-rate model. On Kinetics-600, this recovers the lost accuracy (MoViNet-A5-Stream rises from 82.0% to 82.9%, surpassing Base at 82.7%).
+
+However, the "same FLOPs" headline conceals real deployment costs: **parameters, storage, and training cost double**. Serial execution on edge hardware doubles latency; parallel execution doubles peak memory. Trading a $2\times$ model footprint for ~0.8% accuracy is rarely justified in production deployment; accepting the ~1% causality penalty is generally preferable.
+
+## Failure Boundaries
+
+Exact equivalence of Stream Buffers holds only under strict preconditions. Understanding where those preconditions break clarifies the limits of streaming 3D CNNs.
+
+### Precondition 1: Causal Completeness
+
+**Every operator in the computation graph must be strictly causal.**
+
+A single remaining global spatiotemporal pool or bidirectional attention layer leaks future frames immediately, invalidating equivalence between segmented streaming and dense full-sequence execution. CausalConv, CGAP, and CausalSE must therefore be deployed together as an indivisible set.
+
+### Precondition 2: No Temporal Downsampling
+
+Using buffer size $b = k - 1$ assumes temporal stride $s=1$ and dilation $d=1$.
+
+With temporal dilation $d$, effective kernel width expands to $k_{\text{eff}} = k + (k-1)(d-1)$, requiring a larger buffer:
+
+$$
+b = d \cdot (k - 1)
+\tag{14}
+$$
+
+Introducing temporal striding ($s > 1$) in intermediate layers is much harder: halving temporal resolution causes one deep time step to span multiple shallow time steps, breaking strict frame-by-frame alignment across layers. Prohibiting temporal downsampling in TuNAS preserves streaming alignment structurally.
+
+### Precondition 3: Numerical Expiration
+
+In CGAP, running sum $S_t$ accumulates in FP32. Under IEEE 754, FP32 provides 24 bits of mantissa precision (~7 decimal digits).
+
+As $S_t$ grows over time, rounding errors accumulate. Numerical absorption occurs once $S_t$ becomes large enough that a new frame's contribution $\bar{x}_t$ falls below $S_t \times 2^{-24}$, causing new activations to vanish upon addition.
+
+With ReLU or Hard Swish activations typically producing positive means of order $\mathcal{O}(1)$, $S_t$ grows linearly with frame count. Reaching $2^{24} \approx 1.68 \times 10^7$ requires over 16 million continuous frames—roughly 155 hours (nearly a week) at 30 fps.
+
+For clips lasting minutes to hours, FP32 drift is negligible. For continuous 24/7 surveillance streams that never restart, implement Kahan compensated summation or periodic state resets.
+
+### Precondition 4: Semantic Expiration
+
+More critical than floating-point drift is **semantic expiration**.
+
+Equation (10) weights every frame equally: at frame $t$, the newest frame carries weight $1/t$. As playback lengthens, newly occurring actions are increasingly diluted by historical frames.
+
+If a subject runs during minute 1 and falls during minute 10 of an open stream, equal-weight CGAP responds only after minutes of relaxation. After running for several minutes, the model becomes effectively insensitive to action transitions.
+
+This blind spot exists because Kinetics contains single-action clips under 10 seconds, where equal weighting is near-optimal. For open continuous streams, replace equal-weight CGAP with an Exponential Moving Average (EMA) or fixed sliding-window pool:
+
+$$
+\bar{S}_t = (1 - \alpha) \bar{S}_{t-1} + \alpha \bar{x}_t
+\tag{15}
+$$
+
+Setting decay factor $\alpha$ to match the training horizon (e.g., effective window $2/\alpha \approx 64$ frames) preserves responsiveness to new events during long-running inference.
+
+## Experimental Audit
+
+Audit the paper's core ablation and main benchmark tables against these mechanisms.
+
+### Core Metrics and Ablation Ledger
+
+Table 4 of the original paper ablates causal operator replacements incrementally (MoViNet-A1 on Kinetics-600):
+
+| Convolution Mode | SE Mode | Positional Encoding | Top-1 Accuracy (%) | Interpretation |
+|---|---|---|---|---|
+| Non-causal 3D Conv | Global SE (non-causal) | None | 75.2 | Offline baseline with bidirectional future access |
+| Non-causal 3D Conv | No SE | None | 73.3 | Removing SE costs 1.9% (true SE value without causality) |
+| CausalConv | Global SE (non-causal) | None | 74.9 | Causal conv only costs 0.3%; future leaks via global SE |
+| CausalConv | CausalSE (causal) | None | 73.5 | All future information paths severed |
+| CausalConv | CausalSE (causal) | Yes (PosEnc) | 74.0 | PosEnc stabilizes early variance (+0.5%) |
+| CausalConv | No SE | None | 72.1 | Causal conv without SE; lowest accuracy |
+
+This table is internally consistent and clarifies how future information (hindsight) flows across operators:
+
+1. **Fungibility of future context**: Total causalization cost between full causal (74.0%) and offline baseline (75.2%) is 1.2%. Causalizing convolutions alone costs only 0.3% (75.2 → 74.9); causalizing SE adds the remaining 0.9% (74.9 → 74.0). The two steps add cleanly, confirming that global SE pooling acts as the primary conduit leaking future context.
+2. **Deterministic PosEnc gain**: Under full causality, PosEnc lifts accuracy from 73.5% to 74.0%, confirming its stabilizing effect on early CGAP variance.
+3. **Decomposing SE's true value**: Comparing CausalConv with and without global SE shows a 2.8% gap (74.9 → 72.1), matching the paper's text claim of "dropping 2.9% without SE"—though the text misattributes it to the base model. Splitting that 2.8% yields ~1.9% from channel recalibration itself (74.0 → 72.1) and ~0.9% from future leakage (74.9 → 74.0). SE's primary contribution is recalibration, not hindsight leakage.
+
+### Memory and Compute Main Table Audit
+
+Compare MoViNet models on Kinetics-600 against X3D (CVPR 2020), using data from Tables 2 and 3. Memory values include only figures explicitly printed in paper tables (X3D table memory values are not reported and marked accordingly):
+
+| Architecture | Evaluation Mode | Frames & Resolution | FLOPs (G) | Peak Memory (MB) | Top-1 (%) | Key Takeaway |
+|---|---|---|---|---|---|---|
+| X3D-M* | Single-clip offline (repro) | $1 \times 50$, $256^2$ | 19.4 | — (not tabulated) | 76.9 | Manual scaling baseline (reproduced by MoViNet authors) |
+| MoViNet-A1-Base | Single-clip offline | $1 \times 50$, $172^2$ | 6.02 | 191 | 76.0 | NAS backbone matching X3D-M with ~1/3 FLOPs |
+| MoViNet-A1-Stream | Frame-by-frame streaming | $1 \times 50$, $172^2$ | 6.06 | 72 | 75.6 | 62% memory drop; only 0.4% causalization cost |
+| X3D-XL | Multi-clip offline (30-clip) | $10 \times 16$, $356^2$ | 1452 | — (not tabulated) | 81.9 | High-compute X3D flagship |
+| MoViNet-A5-Base | Single-clip offline | $1 \times 120$, $320^2$ | 281 | 2040 | 82.7 | Dense full-length input exceeds 2 GB memory |
+| MoViNet-A5-Stream | Frame-by-frame streaming | $1 \times 120$, $320^2$ | 282 | 171 | 82.0 | 91.6% memory drop at identical FLOPs; 0.7% accuracy drop |
+| MoViNet-A5-Stream-Ens | Dual half-rate ensemble | $2 \times (1 \times 60)$, $320^2$ | 282 | 171 (reported single-model peak) | 82.9 | Recovers drop, but doubles training and storage |
+
+Four audit observations follow directly from the main table:
+
+First, **memory reduction is substantial and consistent**. On A5, peak memory drops from 2040 MB (Base) to 171 MB (Stream)—a 91.6% reduction (nearly $12\times$). On A1, it drops from 191 MB to 72 MB (62% reduction). Both scales confirm that decoupling memory from sequence length holds robustly across model sizes.
+
+Second, **cross-family compute efficiency holds**. A5-Stream reaches 82.0% at 282G FLOPs versus X3D-XL at 81.9% and 1452G FLOPs (~80% compute reduction). A1-Base reaches 76.0% at 6.02G FLOPs versus reproduced X3D-M* at 76.9% and 19.4G FLOPs (0.9% lower accuracy at under one-third the compute).
+
+Third, **evaluation protocol fairness**. Many prior 3D CNN papers trained at low resolution and evaluated at higher resolution with multi-clip cropping. MoViNet maintains matched train/test resolution, reports full-video single-clip FLOPs, and reproduces X3D under the same protocol (marked `*`). However, because table memory values for X3D are omitted, memory comparisons against X3D can only reference Figure 3 curves in the paper, not this table.
+
+Fourth, **bookkeeping discrepancies to disclose**. Several textual inconsistencies appear in the original paper: the text claims "A6 is $5.1\times$ faster than X3D-XL," whereas its own reported FLOPs (386G vs. 1452G) give $3.76\times$. Additionally, A6 is listed as a single model (31.4M parameters) in the main table, while Appendix B acknowledges it is an ensemble of A4 and A5. These presentation flaws do not undermine the core streaming mechanism, but require careful reading when citing figures.
+
+## Summary
+
+Across this series—from I3D inflating 2D convolutions into 3D, to SlowFast turning frame rate into a scheduling parameter, to X3D optimizing expansion along six axes via coordinate descent—3D CNN research has consistently targeted compute efficiency.
+
+MoViNet's distinct contribution moves beyond structural pruning to execution scheduling inside the computation graph. It reframes the long-standing trade-off between linear memory explosion and broken temporal receptive fields as a lossless state reordering. Combining strict causal operators with $b = k - 1$ input-side Stream Buffers transforms a 3D CNN into a deterministic streaming system running frame-by-frame in constant memory.
+
+## Related Notes
+
+- Detailed reading draft: MoViNet reading notes

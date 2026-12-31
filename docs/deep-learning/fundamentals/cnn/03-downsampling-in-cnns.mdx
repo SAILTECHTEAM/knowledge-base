@@ -1,0 +1,509 @@
+---
+sidebar_position: 4
+title: "Downsampling in CNNs"
+description: "Pooling, strided convolution, and aliasing: how spatial resolution is reduced, why anti-aliasing must precede extraction, and how the input stem is designed."
+---
+
+# Downsampling in CNNs
+
+:::info[Scope]
+This article is organized around one core question: when a convolutional neural network (CNN) reduces the spatial resolution of a feature map, what is preserved, what is lost, and why does it sometimes produce incorrect signals?
+
+The discussion does not stop at the computation formulas of max pooling and average pooling. Instead, it splits the downsampling process into two orthogonal stages — "dense local computation" and "periodic extraction" — and then, starting from the sampling theorem of digital signal processing, analyzes how spectral aliasing destroys the stability of convolutional networks under tiny shifts, and examines the mechanism, the benefits, and the design trade-offs of introducing low-pass anti-aliasing filtering into downsampling (for example BlurPool).
+:::
+
+## Why Spatial Resolution Must Drop
+
+Before discussing specific operators, the object of the discussion must be fixed: this article examines **spatial downsampling**, that is, the reduction of the height ($H$) and width ($W$) dimensions of a feature map, not the compression of the channel count ($C$). Channel compression is usually performed by a $1 \times 1$ convolution or a grouped projection; it changes the channel capacity of the feature latent space. Spatial downsampling, in contrast, directly changes the geometric density of the discrete sampling grid.
+
+When designing a CNN architecture, the most immediate question is: if hardware compute were unlimited, should the entire network maintain the original image resolution from the first layer to the last (for example $224 \times 224$ or $1024 \times 1024$)?
+
+The answer is no. The reason a network downsamples layer by layer across different stages is jointly determined by three engineering and task requirements.
+
+### Quadratic Growth of Compute and Storage
+
+The floating-point operation count (FLOPs) of a convolution layer and the memory footprint of the intermediate activation feature maps (activation memory) are both proportional to the product of the spatial resolution $H \times W$.
+
+Assume the input image has size $H \times W$ and $C$ channels. If the network keeps the resolution fixed, the later layers usually have to double the channel count to $2C$ and $4C$ in order to strengthen discriminative capacity. For each additional stacked $3 \times 3$ convolution, the compute of a single layer is:
+
+$$\text{FLOPs} = 2 \times H \times W \times C_{\text{in}} \times C_{\text{out}} \times 3 \times 3$$
+
+If $H \times W$ stays constant, the increase in channel count makes both the compute and the device-memory footprint grow sharply, and the backpropagation of gradients during training quickly exhausts GPU memory.
+
+Once the spatial resolution is halved in both height and width ($H \to \frac{H}{2}, W \to \frac{W}{2}$), the area of the feature map shrinks to $\frac{1}{4}$ of the original. At that point, even if the channel count is doubled ($C \to 2C$), the total compute and the feature-map memory footprint of the next convolution layer shrink to half of the original:
+
+$$\frac{H}{2} \times \frac{W}{2} \times (2C) \times (2C) \times 9 = \frac{1}{2} \times (H \times W \times C \times C \times 9)$$
+
+Spatial downsampling frees a large resource budget for the network topology, allowing the network to reach very high feature dimensionality at an affordable compute cost.
+
+### Leap-Frog Expansion of Receptive Field Coverage
+
+The recurrence formula for the receptive field was derived in [convolution](./convolution-in-cnns):
+
+$$RF_l = RF_{l-1} + (K_l - 1) \times \prod_{i=1}^{l-1} S_i$$
+
+If the stride $S_i$ of every convolution layer equals 1, then after stacking $L$ layers of $3 \times 3$ convolutions the receptive field expands at the linear rate of $+2$ per layer. To make the receptive field cover the entire $224 \times 224$ image, the network has to stack more than 110 standard convolution layers without any downsampling.
+
+If a downsampling step with $S=2$ is introduced, the cumulative stride jump begins to amplify exponentially ($2^1, 2^2, 2^3, 2^4 \dots$). The geometric distance that a $3 \times 3$ kernel in a deep layer traverses on the original input is multiplied accordingly, so that with only a dozen computation stages the neurons at the top of the network can easily establish an observation field that covers the global context of the whole image.
+
+### Different Task Demands on Spatial Localization Accuracy
+
+Beginners often hold an intuitive misconception that "the lower the resolution, the more abstract the semantics". In fact, reducing the spatial resolution is a double-edged sword: while abstracting high-dimensional patterns, it irreversibly erases precise geometric coordinate information.
+
+- **Image classification tasks**: they care about "what is in the picture" (category discrimination) rather than which exact pixel the object occupies. Aggregating global semantics is the primary objective, and the degradation of the spatial dimensions has no negative effect on the final output;
+- **Object detection and semantic segmentation tasks**: they must both determine the category and output precise pixel-level bounding boxes (bounding box) or segmentation masks (segmentation mask). In such tasks, excessive downsampling makes small objects vanish outright from the feature map and turns the contours of objects coarse and blurred.
+
+Therefore modern detection and segmentation networks (such as FPN, U-Net, HRNet) must design elaborate feature pyramids, skip connections (skip connection), or multi-resolution parallel architectures, specifically to compensate for the localization information lost through spatial downsampling.
+
+---
+
+## Separating "Local Computation" from "Extraction"
+
+In many textbooks and codebases, "pooling" and "downsampling" are frequently used as synonyms. This conflation hides the mathematical essence behind feature dimension reduction.
+
+To clarify what actually happens during downsampling, the process has to be split conceptually and strictly into two orthogonal steps:
+
+1. **Dense local operation**: at every discrete grid position, compute some local feature or statistic of that position;
+2. **Discrete extraction (subsampling / decimation)**: along the spatial dimensions, pick positions with a fixed stride and discard the rest.
+
+```text
+Original input sequence X
+       │
+       ▼ (Step 1: dense local computation, stride=1, resolution preserved)
+Dense intermediate feature Z
+       │
+       ▼ (Step 2: pure extraction operator, one element every S)
+Downsampled output Y
+```
+
+### Pure Extraction Viewed on a 1D Sequence
+
+First strip away any spatial filtering or feature transformation and look at pure **extraction**.
+
+Assume a one-dimensional discrete signal $X$:
+
+$$X = [x_0, x_1, x_2, x_3, x_4, x_5, x_6, x_7]$$
+
+Apply a pure extraction operator with stride $2$ (denoted $\downarrow 2$). If the extraction starts at index $0$:
+
+$$Y = X \downarrow 2 = [x_0, x_2, x_4, x_6]$$
+
+In this operation:
+
+- **No local weighting or pattern aggregation takes place**;
+- Every value on the output is strictly equal to some specific point of the original sequence;
+- The values at the odd indices, $x_1, x_3, x_5, x_7$, are discarded outright, as if they had never existed.
+
+### Operator Decoupling: A Two-Stage View of Pooling and Strided Convolution
+
+With this two-way view in place, the common downsampling operators of deep learning can be re-examined:
+
+- **Convolution with stride 2 (strided conv, $K=3, S=2$)**: it is equivalent to **first performing a dense convolution with stride 1 ($K=3, S=1$)**, producing a complete feature-map response at every pixel, and **then performing a pure extraction with stride 2 ($\downarrow 2$)**.
+- **Max pooling with stride 2 (max pooling, $K=2, S=2$)**: it is equivalent to **first performing a dense local maximum filter with stride 1 (sliding window of size 2, stride 1)**, computing the maximum of each neighborhood, and **then performing a pure extraction with stride 2 ($\downarrow 2$)**.
+- **Average pooling with stride 2 (average pooling, $K=2, S=2$)**: it is equivalent to **first smoothing the feature map with a mean filter (stride 1)**, and **then performing a pure extraction with stride 2 ($\downarrow 2$)**.
+
+Although in the CUDA kernel implementations of practical frameworks the two steps are fused into a single strided memory read to save compute and memory (only the positions that will be kept are computed), **in theoretical analysis, completely separating "what is computed at every position" from "which positions' results are finally kept" is the key to understanding aliasing and shift sensitivity**.
+
+---
+
+## Max Pooling, Average Pooling, and Strided Convolution
+
+With the decoupled view established, the three common downsampling operators are placed under one concrete numerical example for structural comparison.
+
+Let the input be a single-channel $4 \times 4$ feature map $X$:
+
+$$X = \begin{bmatrix}
+1 & 3 & 2 & 4 \\
+5 & 7 & 1 & 3 \\
+2 & 0 & 8 & 6 \\
+4 & 2 & 3 & 1
+\end{bmatrix}$$
+
+Three downsampling operations with stride 2 are applied, each reducing the spatial size to $2 \times 2$.
+
+### Max Pooling
+
+Max pooling usually uses a $2 \times 2$ window with stride $S=2$:
+
+- In the top-left $2 \times 2$ window $\begin{bmatrix} 1 & 3 \\ 5 & 7 \end{bmatrix}$, the maximum is taken: $\max(1, 3, 5, 7) = 7$;
+- In the top-right $2 \times 2$ window $\begin{bmatrix} 2 & 4 \\ 1 & 3 \end{bmatrix}$, the maximum is taken: $\max(2, 4, 1, 3) = 4$;
+- In the bottom-left $2 \times 2$ window $\begin{bmatrix} 2 & 0 \\ 4 & 2 \end{bmatrix}$, the maximum is taken: $\max(2, 0, 4, 2) = 4$;
+- In the bottom-right $2 \times 2$ window $\begin{bmatrix} 8 & 6 \\ 3 & 1 \end{bmatrix}$, the maximum is taken: $\max(8, 6, 3, 1) = 8$.
+
+The final output is:
+
+$$Y_{\text{max}} = \begin{bmatrix}
+7 & 4 \\
+4 & 8
+\end{bmatrix}$$
+
+**Mechanism characteristics**:
+
+- **Parameter-free**: there are no learnable weights, and no gradient-update bandwidth is consumed;
+- **Extremum preservation**: it assumes that strong responses (high values) indicate the presence of salient features (strong edges, high-confidence patterns), while weak responses are mostly background noise. It keeps only the most significant local activation and completely flattens the relative differences among the remaining local values;
+- **Nonlinear**: even without an activation function, the maximum operation is itself highly nonlinear.
+
+### Average Pooling
+
+The same window size of $2 \times 2$ and stride $S=2$ are used:
+
+- Top left: $\frac{1+3+5+7}{4} = 4.0$;
+- Top right: $\frac{2+4+1+3}{4} = 2.5$;
+- Bottom left: $\frac{2+0+4+2}{4} = 2.0$;
+- Bottom right: $\frac{8+6+3+1}{4} = 4.5$.
+
+The final output is:
+
+$$Y_{\text{avg}} = \begin{bmatrix}
+4.0 & 2.5 \\
+2.0 & 4.5
+\end{bmatrix}$$
+
+**Mechanism characteristics**:
+
+- **Parameter-free**: likewise there are no learnable parameters;
+- **Smooth averaging**: the output depends on every input value inside the window, and small local perturbations are absorbed by the averaging;
+- **Linear smoothing**: in the dense computation stage it is equivalent to a low-pass mean filter whose kernel weights are constantly $\frac{1}{4}$.
+
+### Strided Convolution
+
+A $3 \times 3$ kernel with stride $S=2$ and padding $P=1$ is used.
+
+Unlike pooling, strided convolution has a learnable weight tensor and bias. Every value of the output depends not only on all 9 input pixels of the current $3 \times 3$ window, but also on the weight allocation for local aggregation that is learned from the training data.
+
+**Mechanism characteristics**:
+
+- **Learnable parameters**: the network can decide on its own, driven by the loss function, whether to learn edge sharpening, smooth averaging, or some specific geometric template;
+- **Cross-channel reorganization**: combined with multiple channels, strided convolution can perform spatial downsampling and a nonlinear remapping of the channel dimension at the same time;
+- **Compute fusion**: in engineering practice, strided convolution is often used to replace the cascaded "convolution + pooling" structure (such as the downsampling residual block of ResNet).
+
+### Side-by-Side Comparison of Mechanisms
+
+The essential differences among the three in terms of information organization are summarized below:
+
+| Operator type | Learnable parameters | Local organization | Input elements the output depends on | Algebraic property of the operator |
+| :--- | :--- | :--- | :--- | :--- |
+| **Max pooling** | None | Selects the strongest local activation | Depends on a single point inside the window (the maximum) | Nonlinear, hard selection |
+| **Average pooling** | None | Spatial mean smoothing | Depends uniformly on all points inside the window | Linear, smoothing filter |
+| **Strided convolution** | Yes (kernel weights + bias) | Data-driven linear weighted combination | Weighted dependence on all points of the covered neighborhood | Linear (without a subsequent activation) |
+
+It must be emphasized once more: all three operators are in essence **some form of local information aggregation followed by an extraction of the spatial coordinates**. Downsampling is not the patent of any particular pooling operator; it is an intrinsic spatial degradation that accompanies any operation whose stride is greater than 1.
+
+---
+
+## Why Downsampling Produces Aliasing
+
+Now the core question of this article is addressed: when the system performs a strided extraction on a feature map, what exactly is lost? Why can this discarding cause the system to produce entirely spurious signals?
+
+### A 1D Alternating Sequence Experiment: Extreme Phase Sensitivity
+
+Construct the simplest discrete periodic signal: values oscillating at high frequency between $+1$ and $-1$:
+
+$$X = [1, -1, 1, -1, 1, -1, 1, -1]$$
+
+This signal represents the highest-frequency alternating texture in a feature map (for example a checkerboard, a dense zebra stripe, or a fine fence edge).
+
+Now apply an extraction with stride 2 ($\downarrow 2$) to this signal:
+
+- **Experiment A (extraction starting at index 0)**:
+  pick the values at the even indices:
+  $$Y_{\text{even}} = [X_0, X_2, X_4, X_6] = [1, 1, 1, 1]$$
+- **Experiment B (extraction starting at index 1, that is, shifting the input by one unit before extracting)**:
+  pick the values at the odd indices:
+  $$Y_{\text{odd}} = [X_1, X_3, X_5, X_7] = [-1, -1, -1, -1]$$
+
+Observe this extremely elementary result: the originally high-frequency oscillating alternating waveform **completely loses its oscillatory character after extraction and degenerates into a flat DC signal with no variation whatsoever**. Worse: because the starting phase of the sampling differs by a single element, the polarity of the output signal is completely reversed (from all $+1$ to all $-1$).
+
+What the system loses is by no means merely "some peripheral texture detail"; it **misreads a high-frequency signal as a completely different low-frequency pseudo-signal**.
+
+### The Nyquist Sampling Theorem and Spectral Aliasing
+
+This phenomenon has a mature and rigorous mathematical explanation in signal processing: **aliasing**.
+
+#### (1) The Nyquist Limit
+
+According to the Nyquist theorem, to fully preserve all the information contained in a discrete signal, the sampling frequency $f_s$ must be strictly greater than twice the highest frequency component $f_{\text{max}}$ of the signal:
+
+$$f_s > 2 f_{\text{max}}$$
+
+For a discrete sequence, the range of discrete angular frequencies at a sampling step of 1 is $[-\pi, \pi]$. When a downsampling with stride 2 is performed, the spatial sampling rate is halved ($f_s' = \frac{f_s}{2}$). The highest cutoff angular frequency that the system can represent losslessly is halved accordingly:
+
+$$\omega_{\text{Nyquist}} = \frac{\pi}{2}$$
+
+#### (2) Periodic Folding of the Frequency Spectrum
+
+In the frequency domain, extraction in the time domain corresponds to the **periodic extension and stretched superposition of the discrete spectrum**. Let the spectrum of the original signal under the discrete Fourier transform be $\hat{X}(\omega)$; the output spectrum after downsampling by a factor of 2 is:
+
+$$\hat{Y}(\omega) = \frac{1}{2} \left[ \hat{X}\left(\frac{\omega}{2}\right) + \hat{X}\left(\frac{\omega - 2\pi}{2}\right) \right]$$
+
+If the original input contains high-frequency components with an angular frequency above $\frac{\pi}{2}$ (that is, abrupt changes with a period of less than 4 pixels), then when the spectrum is replicated with a $\pi$ period the high-frequency energy crosses the Nyquist boundary and **folds into and superimposes onto the low-frequency region**.
+
+Once high-frequency components fold into the low frequencies, an observer in the low-frequency band can no longer tell whether this energy was originally a genuine, slowly varying low-frequency signal or an artifact aliased down from a high-frequency change. Visually, this appears as spurious moiré patterns (moiré pattern), stair-step aliasing, and flickering jumps.
+
+```text
+Frequency-domain sketch:
+Original signal spectrum (with high-frequency components):
+         / \             / \
+________/   \___________/   \________  (frequency > pi/2)
+            -pi/2   0   pi/2
+
+After downsampling (high frequencies folded into low frequencies):
+         / \     / \
+________/   \___/   \________  (high-frequency components read as low frequency, aliasing occurs)
+            -pi/2 0 pi/2
+```
+
+### Why Anti-Aliasing Filtering Must Precede Extraction
+
+If aliasing is to be eliminated, what should be done?
+
+The answer is the classic **anti-aliasing filtering (anti-aliasing filtering)**: before the downsampling extraction, force a **low-pass filter (low-pass filter)** into the path, pre-emptively removing the frequency components above the Nyquist limit (that is, the edges and noise in the input that vary too abruptly and easily cause aliasing).
+
+The causal order here is critical:
+
+- **Extract first, filter later (wrong)**: if the strided extraction is applied directly, the high frequencies have already folded and polluted the low-frequency signal. Applying a smoothing filter afterwards merely flattens the overall contrast of the image and cannot remove the spurious signals that have already aliased into the low-frequency band;
+- **Filter first, extract later (correct)**: before the extraction takes place, the frequencies above $\frac{\pi}{2}$ are attenuated below a safe threshold, which guarantees that no overlap occurs when the spectrum folds. Although this sacrifices extreme sharpness (the image looks slightly smoother), it guarantees the purity and trustworthiness of the retained low-frequency signal.
+
+---
+
+## Why Shifting One Pixel Can Change the Output Noticeably
+
+Many beginners, and even practitioners, hold a deeply rooted belief: "convolutional networks are naturally shift invariant, because max pooling picks the maximum inside a small window; if the object moves a little, the selected maximum is still the same."
+
+**This is a serious misconception.** In fact, classical CNN architectures exhibit a surprisingly fragile sensitivity to tiny shifts. Richard Zhang pointed out this phenomenon in the 2019 study *Making Convolutional Networks Shift-Invariant Again*: shifting the input image right by merely 1 pixel can make the final class prediction probabilities of modern deep networks (such as VGG and ResNet) jump substantially, and can even change the predicted class itself.
+
+The culprit behind this phenomenon is precisely **the phase drift of the sampling grid and the spectral aliasing that occur during downsampling**.
+
+### How the Sampling Start Phase Corrupts Downsampled Features
+
+As pointed out in [convolution](./convolution-in-cnns), a standard convolution with stride 1 and no padding has strict shift equivariance. If the input is shifted by 1 unit, the output feature map shifts by exactly 1 unit as well.
+
+But as soon as downsampling (stride $S=2$) is introduced, the situation deteriorates sharply.
+
+Consider a simple local activation pattern. Suppose a feature detector kernel excites the following response sequence on the input feature map:
+
+$$A = [0, 8, 2, 0, 0, 0]$$
+
+Apply max pooling with stride 2 (window size 2, stride 2) on the sequence $A$:
+
+- First window $[0, 8] \to 8$;
+- Second window $[2, 0] \to 2$;
+- Third window $[0, 0] \to 0$.
+- The output is: $Y_A = [8, 2, 0]$.
+
+Now suppose the input object in the image shifts right by 1 pixel. By the shift equivariance of convolution, the response sequence excited by the detector kernel also shifts right by 1 pixel:
+
+$$B = [0, 0, 8, 2, 0, 0]$$
+
+Apply the same max pooling with stride 2 to the sequence $B$:
+
+- First window $[0, 0] \to 0$;
+- Second window $[8, 2] \to 8$;
+- Third window $[0, 0] \to 0$.
+- The output is: $Y_B = [0, 8, 0]$.
+
+Comparing $Y_A = [8, 2, 0]$ with $Y_B = [0, 8, 0]$, the output appears to preserve the shifted shape (the value 8 has simply moved one output cell to the right).
+
+But what if **two peaks** appear, or the signal falls on the boundary between different windows?
+
+Consider the sequence:
+
+$$C = [1, 5, 2, 6, 1, 0]$$
+
+Pooling output (window size 2, stride 2):
+
+- $\max(1, 5)=5$;
+- $\max(2, 6)=6$;
+- $\max(1, 0)=1$.
+- Output: $Y_C = [5, 6, 1]$.
+
+Now the input shifts by 1 pixel:
+
+$$C_{\text{shift}} = [0, 1, 5, 2, 6, 1]$$
+
+Pooling again:
+
+- $\max(0, 1)=1$;
+- $\max(5, 2)=5$;
+- $\max(6, 1)=6$.
+- Output: $Y_{C_{\text{shift}}} = [1, 5, 6]$.
+
+Aligning the two output vectors for observation: the original feature vector is $[5, 6, 1]$, and after a shift of 1 pixel the output vector becomes $[1, 5, 6]$. In the multidimensional feature space, the cosine distance and the Euclidean distance between these two vectors are already far apart. If the subsequent fully connected classification head assigns different weights to the features at different positions, this 1-pixel displacement immediately triggers violent oscillation of the discriminative scores.
+
+### Integer-Multiples-of-Stride Shifts vs Arbitrary Integer Shifts
+
+Why does a shift of 1 pixel cause such a drastic change? The root cause lies in **the periodicity of the extraction grid**.
+
+Let the downsampling stride be $S$:
+
+1. **When the input shift is an integer multiple of the stride ($\Delta x = k \cdot S, k \in \mathbb{Z}$)**:
+   the extraction sampling points shift over the input by exactly $k$ periods. The downsampled output feature map then shifts by exactly $k$ cells, and **shift equivariance still holds**;
+2. **When the input shift is not an integer multiple of the stride ($\Delta x \neq k \cdot S$)**:
+   the sampling grid falls on a different sub-pixel phase (sub-pixel phase). Because of the aliasing mechanism described above, the high-frequency components fold into the feature map with the opposite phase, so the output values are not only misaligned in position but are also distorted nonlinearly in magnitude.
+
+In a multi-layer CNN, since the network stacks multiple stride-2 downsampling layers one after another, the effective stride of the whole network typically reaches 16 or even 32. This means the input image must shift by exactly 32 pixels, a coincidence, before the deep features can exhibit the desired equivariance; for any intermediate shift between 0 and 31 pixels, the high-frequency feature maps inside the network suffer aliasing distortions of varying degree.
+
+---
+
+## What Anti-Aliasing Downsampling Solves and What It Does Not
+
+Since the root cause of classical downsampling lies in "extracting high-frequency signals directly without filtering", the natural technical evolution is to add the low-pass filtering before the extraction.
+
+### BlurPool: Inserting a Low-Pass Filter After Decoupling
+
+Richard Zhang and colleagues proposed the simple and elegant **BlurPool (anti-aliased pooling)** structure, based on the sampling theorem of signal processing.
+
+Its core idea is exactly the analytical model established in the second section of this article: **strictly decomposing a strided aggregation operator into three independent steps — local computation, anti-aliasing low-pass filtering, and discrete extraction.**
+
+#### (1) Substitution in Strided Convolution
+
+The original strided convolution ($K=3, S=2$):
+
+$$\text{Conv}(K=3, S=2) \quad \Longrightarrow \quad \text{Conv}(K=3, S=1) \;\to\; \text{BlurFilter}(K=3, S=1) \;\to\; \text{Subsample}(\downarrow 2)$$
+
+In engineering implementations, the stride-1 low-pass filtering and the extraction are usually merged into a single strided depthwise convolution (depthwise conv), whose kernel weights are fixed to the classic binomial discrete approximation of a Gaussian kernel (for example $[1, 2, 1] / 4$ in one dimension, or a triangular/Gaussian kernel in two dimensions):
+
+$$B = \frac{1}{16}\begin{bmatrix}
+1 & 2 & 1 \\
+2 & 4 & 2 \\
+1 & 2 & 1
+\end{bmatrix}$$
+
+#### (2) Substitution in Max Pooling
+
+This is where mistakes are easiest to make: many people assume that anti-aliased pooling means "blur the image with a Gaussian first, then feed it into max pooling".
+
+That approach does not work. Because **the maximum operation ($\max$) is itself a nonlinear extremum-selection operator, it reintroduces sharp high-frequency transitions into the smoothed image**.
+
+The correct order of BlurPool is:
+
+$$\text{MaxPool}(K=2, S=2) \quad \Longrightarrow \quad \text{MaxPool}(K=2, S=1) \;\to\; \text{BlurFilter} \;\to\; \text{Subsample}(\downarrow 2)$$
+
+```text
+Standard max pooling (MaxPool stride=2):
+Input ──> [ dense Max computation + strided extraction ] ──> heavily aliased output
+
+BlurPool max pooling:
+Input ──> [ dense Max computation (stride=1) ] ──> [ low-pass filter Blur ] ──> [ pure extraction (stride=2) ] ──> shift-stable anti-aliased output
+```
+
+1. First compute the local maximum at every position densely with stride 1, preserving the salient activations of feature detection;
+2. Before the extraction, smooth these max-value feature maps through the low-pass filter $B$, removing the super-critical frequency components introduced by the extremum selection;
+3. Finally perform the strided extraction.
+
+Experiments show that with only this simple parameter-free structural change, the prediction stability under a 1-pixel shift (shift invariance) of classical models such as ResNet is markedly restored, and the classification accuracy and the generalization robustness improve as well.
+
+### The Limits and Trade-offs of the Approach
+
+Although BlurPool repairs the theoretical hole in shift sensitivity from first principles, when it lands in a real engineering architecture its trade-off boundaries must be recognized clearly, and it must not be deified as a universal cure.
+
+#### (1) The Conflict Between Smoothing and High-Frequency Discriminative Features
+
+Low-pass filtering is physically, in essence, a Gaussian smoothing of the feature map. Removing the high frequencies does eliminate the aliasing, but it inevitably blurs the small boundaries and the sharp textures of objects. If the core discriminative clues of a task depend heavily on minute fine structures (for example fine-grained bird feather discrimination or the detection of tiny defects), forcibly introducing a low-pass filter may erase key high-frequency discriminative information.
+
+#### (2) The Cost in Compute and Memory Bandwidth
+
+Splitting the originally fused strided convolution into "dense computation + depthwise filter-and-extract" adds only a limited amount of floating-point compute, but it breaks the highly optimized single-kernel fusion of memory reads and writes. In latency-critical real-time embedded inference, the additional memory traffic on the intermediate feature maps incurs a certain latency overhead.
+
+#### (3) Shift Stability Is Not Shift Invariance
+
+Anti-aliasing technology solves **the spurious distortion caused by abrupt sampling phase changes and spectral folding**, so that the feature maps before and after a shift maintain a smooth and continuous numerical transition. But it does not eliminate the feature shift at the network level. For classification tasks that require strictly output-level spatial invariance, the network still has to rely on global average pooling (global average pooling) or on high-dimensional semantic abstraction to close the final invariance loop.
+
+---
+
+## How the Input End Downsamples: Designing the Stem
+
+In the discussion above, the downsampling operators examined mostly appear in the middle and later stages of the network, where they act on feature maps that already have a certain channel depth. At the very front of the entire convolutional network, however, the input data is a high-resolution natural image that has undergone no abstraction at all (for example $224 \times 224 \times 3$ in common classification benchmarks).
+
+The first group of downsampling and channel-expansion operations that the input goes through before entering the main feature-extraction network (the backbone stages) is commonly called the **stem** in modern architecture design (literally the "root" of the network).
+
+The core task of the stem is extremely pure, yet it faces sharp engineering trade-offs: **within the shortest computation path, rapidly bring the high resolution of the original image down and expand the barren 3-channel color space into wider channels with a preliminary feature-representation capacity, so that the main network does not spend the bulk of its compute on a huge spatial grid**.
+
+Different classic networks give radically different design philosophies for this first downsampling step. Two of the most representative structures are selected for comparison:
+
+1. **The classic ResNet-style stem**: a single large-kernel strided convolution followed by max pooling;
+2. **The modern ConvNeXt-style stem**: a single non-overlapping patchify strided convolution.
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph ResNet_Stem [ResNet-style stem: two-stage cascaded downsampling]
+        direction LR
+        in_r["Input image<br/>(3, 224, 224)"] --> c7["7×7 convolution, stride=2, pad=3<br/>output channels 64"]
+        c7 --> bn_r["BN + ReLU<br/>(64, 112, 112)"]
+        bn_r --> mp["3×3 max pooling, stride=2, pad=1"]
+        mp --> out_r["Stage 1 input<br/>(64, 56, 56)"]
+    end
+
+    subgraph ConvNeXt_Stem [ConvNeXt-style stem: single-step patchify]
+        direction LR
+        in_c["Input image<br/>(3, 224, 224)"] --> c4["4×4 convolution, stride=4, pad=0<br/>output channels 96"]
+        c4 --> ln_c["LayerNorm"]
+        ln_c --> out_c["Stage 1 input<br/>(96, 56, 56)"]
+    end
+```
+
+The essential differences between the two designs are dissected from first principles of spatial geometry, computational cost, and frequency-domain sampling.
+
+### Evolution of Spatial Size and Channel Count
+
+Taking the standard input $X \in \mathbb{R}^{3 \times 224 \times 224}$ as the baseline:
+
+- **ResNet-style design**: first a large convolution with kernel size $K=7$, stride $S=2$, and padding $P=3$ raises the channel count to 64 and halves the spatial size to $112 \times 112$; next come batch normalization and ReLU, followed by a max-pooling layer with $K=3$, stride $S=2$, and padding $P=1$. After these two consecutive 2× downsampling steps, the final output tensor has shape $64 \times 56 \times 56$;
+- **ConvNeXt-style design**: it borrows the idea of the Vision Transformer (ViT), which breaks the input into mutually non-overlapping patches (usually called patchify), and directly uses a standard convolution with kernel size $K=4$, stride $S=4$, and no padding ($P=0$), projecting the channel count to 96 in a single step (as in ConvNeXt-T) and dropping the spatial size to $56 \times 56$ at once. Only a single LayerNorm follows.
+
+When both designs finally feed the features into the main stages, the spatial resolutions are exactly aligned (both $\frac{1}{4}$ of the original size, i.e. $56 \times 56$); the overall downsampling ratio is 4× in both cases.
+
+### Overlap of Sampling Windows and the Starting Point of the Receptive Field
+
+The most intuitive geometric difference between the two lies in **the overlap of how the input pixels are covered**:
+
+- **The ResNet-style stem has highly overlapping windows**: the first $7 \times 7$ convolution has stride 2, which means the receptive-field windows of two adjacent output cells overlap by $7 - 2 = 5$ pixels in each of the horizontal and vertical directions, an overlap area above 70%; the subsequent max-pooling kernel has size 3 and stride 2, so adjacent windows overlap by 1 more pixel. This smooth, sliding, overlapping sampling keeps every one of the $56 \times 56$ feature positions in gradual geometric continuity with its surroundings;
+- **The ConvNeXt-style stem has strictly non-overlapping windows**: because the kernel size equals the stride ($K=4, S=4, P=0$), the kernel cuts an independent local grid out of the original image every 4 pixels. The input image is neatly partitioned into independent $4 \times 4$ pixel tiles, with no gaps and without mutual inclusion. The 48 raw values inside each tile ($3 \times 4 \times 4$) are projected directly into one feature vector on the output channels through a set of linear weights. At this step there is absolutely no cross-boundary interaction and no weight sharing in the spatial dimension between tiles.
+
+This non-overlapping tile projection is extremely simple in computational structure, but in physical intuition it abandons the pixel-level gradual smooth transition and pushes all the information exchange across tile boundaries entirely to the convolution layers inside the later stages.
+
+### Comparison of the Compute Burden at High Resolution
+
+Why do many modern architectures tend to simplify or redesign the stem? The root cause is that **the computational overhead of convolution on a high-resolution grid is extremely heavy**.
+
+The multiply-accumulate formula of the standard 2D convolution, $\text{MACs} = H_{\text{out}} \cdot W_{\text{out}} \cdot K^2 \cdot C_{\text{in}} \cdot C_{\text{out}}$, was derived in [convolution](./convolution-in-cnns).
+
+The multiply-accumulate counts (MACs) of the two stems in the forward pass are quantified below:
+
+- **ResNet-style stem**:
+  1. $7 \times 7$ convolution stage: 3 input channels, 64 output channels, and an output spatial resolution as high as $112 \times 112$.
+     $$\text{MACs}_{\text{conv}} = 112 \times 112 \times (7 \times 7) \times 3 \times 64 \approx 1.18 \times 10^8 \text{ MACs } (118 \text{ M})$$
+  2. Max-pooling stage: although pooling contains no channel multiplication, it still has to perform dense local addressing and extremum comparison over 64 channels on the large $112 \times 112$ grid, which produces a non-negligible device-memory traffic cost;
+- **ConvNeXt-style stem**:
+  single-step $4 \times 4$ convolution: 3 input channels, 96 output channels, and an output spatial resolution landing directly at $56 \times 56$.
+  $$\text{MACs}_{\text{patchify}} = 56 \times 56 \times (4 \times 4) \times 3 \times 96 \approx 1.45 \times 10^7 \text{ MACs } (14.5 \text{ M})$$
+
+Comparing the two sets of numbers makes it clear: **the compute of the ConvNeXt patchify stem is only about $\frac{1}{8}$ of the classic ResNet stem (14.5 M vs 118 M)**.
+
+Because the ResNet $7 \times 7$ convolution slides directly over the large $112 \times 112$ spatial grid, even with only 3 input channels it still swallows more than 110 million multiply-accumulate operations. This is also why, in the later ResNet variants (such as ResNet-D or the Inception family), researchers commonly replace the single $7 \times 7$ convolution with three cascaded $3 \times 3$ strided convolutions, which reduces the computational density while preserving a smooth receptive field. ConvNeXt, by enlarging the stride of a single step, skips any dense multiply-accumulate at the $112 \times 112$ resolution altogether.
+
+### How Aliasing and Sampling Issues Manifest at the Input End
+
+Returning to the spectral aliasing perspective established in the earlier sections: downsampling at the input end is the "first shock" that the frequency-domain signal fidelity of the whole network receives.
+
+1. **The input image is a full-band signal**: the raw pixels of a natural image have undergone no feature smoothing inside the neural network, and their edges, reflections, and fine textures (for example hair and fabric grids) contain extremely rich high-frequency energy;
+2. **The double aliasing hazard of the ResNet-style stem**:
+   - The first-level $7 \times 7$ convolution samples with stride 2; without an explicit low-pass constraint, the high-frequency components above the Nyquist limit fold directly into the $112 \times 112$ features;
+   - The second-level max pooling again extracts with stride 2. As revealed in the sixth section, the max-pooling operator not only cannot low-pass against aliasing; its nonlinear extremum selection instead reintroduces spurious sharp high-frequency transitions into the feature map, producing a more severe aliasing effect during the subsequent second extraction;
+3. **The aliasing behavior of the ConvNeXt patchify**: the single-step stride-4 non-overlapping strided projection amounts to discretely sampling the image on an extremely sparse spatial grid; in theory its Nyquist cutoff frequency is compressed further into an extremely low band. If the input image contains high-frequency periodic stripes, this rigid block-wise partition unavoidably introduces significant sampling distortion into the feature basis. Engineering measurements on ConvNeXt nevertheless show that, because the later stages are extremely deep and are equipped with powerful data augmentation (such as RandAugment and Mixup), the network can to some extent learn a generalization resilience against the aliasing pattern of this initial stage.
+
+Through the analysis above, the understanding of the stem no longer stays at "a few convolution layers that shrink the picture": **the stem is the first fierce contest between spatial smoothing fidelity (overlapping convolutional filtering) and the early compute budget (the speed of the stride leap)**.
+
+As for the features downsampled by the stem to $56 \times 56$ — how they should be paired with different channel widths, how many stages should be carved out, and how the block counts and the compute budget should be distributed rationally among those stages — is discussed in the whole-network design article.
+
+---
+
+## Summary: The Logic Loop of Downsampling Design
+
+Looking back over the whole article, downsampling in a CNN is far from a simple "shrink the picture" operator; it is the product of a complex compromise among the compute budget, the expansion of the receptive field, and the spatial fidelity:
+
+1. **The fundamental contradiction of downsampling**: lowering the resolution releases an enormous amount of compute and stretches the receptive field, but the brute-force strided extraction breaks the continuity of discrete sampling;
+2. **The decoupling of the essence of the operator**: whether it is pooling or strided convolution, it should logically be decoupled into "dense local feature extraction" and "periodic extraction of the spatial grid";
+3. **The root of shift sensitivity**: unfiltered extraction directly violates the Nyquist sampling theorem, and the folding of high-frequency energy into the low frequencies produces aliasing, which makes the network oscillate violently under a tiny single-pixel displacement;
+4. **The philosophy of the engineering fix**: adding a low-pass filter before the extraction (such as BlurPool) is the correct path back to classical signal processing, but in real network design, whether to use it and which cutoff radius to choose always remain an engineering trade-off between feature sharpness and shift stability.

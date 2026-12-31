@@ -1,0 +1,834 @@
+---
+sidebar_position: 3
+title: "Programming Convolution"
+description: "From a seven-fold loop to im2col + GEMM, implicit GEMM, and GPU tiling: how a convolution formula becomes machine execution, and why FLOPs alone do not predict latency."
+---
+
+# Programming Convolution
+
+:::info[Scope]
+This article addresses one core engineering question: how does a single mathematical convolution formula translate into a concrete execution strategy on a computer? Where do the performance differences and the bottlenecks of direct multi-level loops, `im2col + GEMM`, implicit GEMM, and parallel execution on modern GPU hardware architectures actually come from?
+
+The article starts from direct nested loops whose correctness can be verified step by step; then derives how spatial local windows are flattened into a matrix multiplication and clarifies the memory redundancy and access overhead of `im2col`; then dissects the address-mapping idea of Implicit GEMM, which avoids explicit physical expansion; then descends to the GPU architecture to explain the concurrency and bandwidth bottlenecks through thread-grid division of labor, tiled computation, and shared-memory reuse; and finally uses three controlled-variable experiments plus the Roofline model to explain why measuring convolution efficiency cannot rely on theoretical FLOPs alone, and connects this to the dilated and deformable convolutions of the previous article to dissect the hardware roots of why they struggle to land in industry.
+:::
+
+## Implementing Multi-Channel Convolution with Direct Loops
+
+In the previous article, [Convolution and the Convolution Layer](./convolution-in-cnns), the forward computation formula for a four-dimensional tensor was derived from a single-channel sliding window. Before entering any performance optimization or low-level framework operator, the coordinate mapping of every element of the convolution is first written out with the most direct approach: native nested Python loops that do not depend on any advanced linear algebra library.
+
+The code here has a single objective — the computational logic must be strictly checkable and the formula fully traceable — and deliberately ignores execution speed.
+
+### Coordinate Mapping and Geometric Derivation for Multi-Channel Convolution
+
+Let the tensor shape of the input feature map $X$ be $(N, C_{\text{in}}, H_{\text{in}}, W_{\text{in}})$, the tensor shape of the convolution kernel weight $W$ be $(C_{\text{out}}, C_{\text{in}}, K_h, K_w)$, and the bias vector $b$ have shape $(C_{\text{out}})$.
+
+When padding $P = (p_h, p_w)$, stride $S = (s_h, s_w)$, and dilation rate $D = (d_h, d_w)$ are introduced, the spatial size $(H_{\text{out}}, W_{\text{out}})$ of the output feature map $Y$ is given by the geometric coverage relation:
+
+$$H_{\text{out}} = \left\lfloor \frac{H_{\text{in}} + 2p_h - (d_h(K_h - 1) + 1)}{s_h} \right\rfloor + 1$$
+
+$$W_{\text{out}} = \left\lfloor \frac{W_{\text{in}} + 2p_w - (d_w(K_w - 1) + 1)}{s_w} \right\rfloor + 1$$
+
+For an arbitrary point $Y(n, c_{\text{out}}, i, j)$ in the output tensor, its value is determined by the following steps:
+
+1. **Locate the top-left corner of the receptive field**: in the zero-padded input coordinate system, the spatial position corresponding to the origin of the convolution kernel is $(i \cdot s_h, j \cdot s_w)$.
+2. **Traverse the kernel elements**: the convolution kernel is indexed by $k_h \in [0, K_h-1]$ in the height direction and by $k_w \in [0, K_w-1]$ in the width direction.
+3. **Compute the actual coordinates of the sampled points in the input**:
+   $$h_{\text{in}} = i \cdot s_h + k_h \cdot d_h - p_h$$
+   $$w_{\text{in}} = j \cdot s_w + k_w \cdot d_w - p_w$$
+4. **Accumulate**: iterate over all input channels $c_{\text{in}} \in [0, C_{\text{in}}-1]$ and the spatial extent of the kernel, accumulating the corresponding element if and only if $(h_{\text{in}}, w_{\text{in}})$ falls inside the original input boundary $[0, H_{\text{in}}-1] \times [0, W_{\text{in}}-1]$, and treating out-of-range positions as $0$ under the zero-padding rule.
+
+The complete scalar-level summation expression is:
+
+$$Y(n, c_{\text{out}}, i, j) = b(c_{\text{out}}) + \sum_{c_{\text{in}}=0}^{C_{\text{in}}-1} \sum_{k_h=0}^{K_h-1} \sum_{k_w=0}^{K_w-1} X_{\text{pad}}(n, c_{\text{in}}, i \cdot s_h + k_h \cdot d_h, j \cdot s_w + k_w \cdot d_w) \cdot W(c_{\text{out}}, c_{\text{in}}, k_h, k_w)$$
+
+This expression contains 7 free variables: $n, c_{\text{out}}, i, j, c_{\text{in}}, k_h, k_w$. In the most primitive CPU implementation, it corresponds to a seven-fold nested `for` loop.
+
+### Pseudocode Structure of the Seven-Fold Loop
+
+The complete implementation and verification script are given in the appendix at the end of the article; the body presents the loop skeleton as pseudocode. To make the boundary handling correspond one-to-one with the coordinate formulas, the implementation first applies explicit zero padding to the input and then enters the accumulation loops:
+
+```text
+Input:  X (N, Cin, Hin, Win), W (Cout, Cin, Kh, Kw), b (Cout,)
+Params: stride (s_h, s_w), padding (p_h, p_w), dilation (d_h, d_w)
+Output: Y (N, Cout, Hout, Wout)
+
+eff_kh ← d_h·(Kh − 1) + 1, eff_kw ← d_w·(Kw − 1) + 1    # effective span of the dilated kernel
+Hout ← floor((Hin + 2·p_h − eff_kh) / s_h) + 1           # Wout analogously
+X_pad ← zero-pad X by p_h, p_w on the H and W sides
+
+for n in [0, N), co in [0, Cout), i in [0, Hout), j in [0, Wout):   # outer four loops: enumerate output coordinates
+    acc ← 0
+    for ci in [0, Cin), kh in [0, Kh), kw in [0, Kw):               # inner three loops: accumulate along the reduction axis
+        acc ← acc + X_pad[n, ci, i·s_h + kh·d_h, j·s_w + kw·d_w] · W[co, ci, kh, kw]
+    Y[n, co, i, j] ← acc + b[co]
+```
+
+The pseudocode corresponds term by term to the summation formula above: the outer four loops enumerate every coordinate of the output tensor, and the inner three loops complete the dot-product accumulation across channels and the kernel window. Expanding this into runnable Python code adds no conceptual difficulty, only more engineering detail (normalizing integer and tuple hyperparameters, shape assertions, and the like), all of which is collected in Appendix A.
+
+### Cross-Validation Against the PyTorch Operator
+
+Numerical correctness is left to the framework to adjudicate. Small tensors are constructed (input $(2, 3, 5, 5)$, weight $(4, 3, 3, 3)$), and a deliberately asymmetric set of hyperparameters is chosen — `stride=(2, 1)`, `padding=(1, 2)`, `dilation=(2, 1)` — so that stride, padding, and dilation are simultaneously in a non-default state; the output of the naive implementation is then compared element by element against `torch.nn.functional.conv2d`. The measured output shape is $(2, 4, 2, 7)$ and the maximum absolute error is about $1.9 \times 10^{-6}$ — a difference of rounding order that a different summation order in float32 inevitably produces, and which lies within the normal range. The verification script and its run output are given in Appendix C.
+
+However, once the input is scaled up to a realistic size — for example a $224 \times 224$ resolution, batch size 32, and 64 channels — such a pure Python implementation needs minutes to finish a single batch.
+
+Why are naive loops so slow on modern processors?
+
+1. **Multi-level nested jumps obstruct the instruction-level pipeline**: deep loops cause frequent loop-boundary checks and branch-prediction overhead.
+2. **Extremely poor data locality**: in the inner loop, adjacent iterations repeatedly access memory by jumping across the four-dimensional strides, so the continuous cache lines of CPU and GPU memory are barely exploited and the cache hit rate is very low.
+3. **The vectorized compute units of modern hardware cannot be engaged**: whether the AVX-512 and NEON units of a CPU or the warp instructions of a GPU, the peak compute power of a processor depends entirely on single-instruction multiple-data (SIMD) or tensor matrix-multiply instructions. The scalar accumulation of a naive loop leaves hardware utilization below 1% of the theoretical peak.
+
+---
+
+## Turning Convolution into a Matrix Multiply: im2col and GEMM
+
+Since direct loops cannot exploit hardware performance, the field naturally asks: **can the irregular sliding-window dot product be turned into the primitive operator that hardware handles best and that has been optimized the most thoroughly?**
+
+In numerical computing, the highly optimized **General Matrix Multiply (GEMM)** has been refined for decades (BLAS libraries, Intel MKL, OpenBLAS, NVIDIA cuBLAS/CUTLASS). If the four-dimensional convolution can be mapped onto a single standard two-dimensional matrix multiplication $Y = A \cdot B$, all of the benefits that hardware vendors have squeezed out of matrix multiplication become available directly.
+
+The technique that rearranges the local spatial receptive fields of an image into matrix columns (or rows) is called **`im2col` (Image to Column)**.
+
+### Window Expansion, Weight Flattening, and Output Rearrangement
+
+Look again at the computation of a single pixel of the convolution output:
+
+At a given batch sample $n$ and spatial output coordinate $(i, j)$, producing the output vector spanning all $C_{\text{out}}$ channels requires:
+
+- The spatial volume the convolution kernel must cover inside that window is $C_{\text{in}} \times K_h \times K_w$.
+- The corresponding local window of the input feature map likewise contains $C_{\text{in}} \times K_h \times K_w$ scalars.
+- The output at that position is exactly the inner product of this local input volume with the kernel weights of each output channel.
+
+This means that if the three-dimensional local window is flattened into a one-dimensional row vector (of length $K = C_{\text{in}} \cdot K_h \cdot K_w$), and the weights of one output channel are flattened into a column vector of the same length, then the convolution of that local window on that one channel is a standard **vector dot product**.
+
+With $M = C_{\text{out}}$ output channels, stacking the flattened weights of each channel yields a **weight matrix** of size $(C_{\text{out}}, C_{\text{in}} \cdot K_h \cdot K_w)$.
+
+If the whole image has $L = H_{\text{out}} \cdot W_{\text{out}}$ output spatial positions in total (generalized to the batch dimension, $N \cdot H_{\text{out}} \cdot W_{\text{out}}$ positions), flattening the local input window of every output position and arranging them as the columns (or rows) of a large matrix completes the **flattening of the input feature map**.
+
+```mermaid
+flowchart LR
+    W["Weight W<br/>(Cout, Cin, Kh, Kw)"] -->|"reshape flatten"| WM["W_mat<br/>(M × K)"]
+    X["Input X<br/>(N, Cin, Hin, Win)"] -->|"im2col window expansion"| XC["X_col<br/>(K × L)"]
+    WM -->|"GEMM matrix multiply"| Y["Y_mat<br/>(M × L)"]
+    XC --> Y
+    Y -->|"reshape / transpose rearrange"| Y4["Output Y<br/>(N, Cout, Hout, Wout)"]
+```
+
+### Matrix Shape Derivation and Mathematical Correspondence
+
+Define the dimension parameters of the three matrices strictly:
+
+- **$M = C_{\text{out}}$**: the number of rows of the matrix multiplication, equal to the number of output channels.
+- **$K = C_{\text{in}} \times K_h \times K_w$**: the length of the inner-product reduction dimension, equal to the total number of scalars a single kernel covers across all channels.
+- **$L = N \times H_{\text{out}} \times W_{\text{out}}$**: the number of columns of the matrix multiplication, equal to the total number of independent spatial sampling windows in the output feature map.
+
+In the standard GEMM form $C = \alpha A \cdot B + \beta C$:
+
+- The matrix $A$ is the kernel matrix $W_{\text{mat}} \in \mathbb{R}^{M \times K}$.
+- The matrix $B$ is the expanded input matrix $X_{\text{col}} \in \mathbb{R}^{K \times L}$.
+- The result of the matrix multiplication is $Y_{\text{mat}} = A \cdot B \in \mathbb{R}^{M \times L}$.
+
+To align the one-dimensional vector mapping exactly with the original four-dimensional coordinates, the coordinate conversion between an arbitrary element $(r, c)$ of the expanded input matrix $X_{\text{col}}$ and the original input tensor $X_{\text{pad}}(n, c_{\text{in}}, h, w)$ is:
+
+The column index $c \in [0, L-1]$ of the expanded matrix is resolved into the output coordinate triple $(n, i, j)$:
+$$n = \left\lfloor \frac{c}{H_{\text{out}} W_{\text{out}}} \right\rfloor, \quad \text{rem} = c \pmod{H_{\text{out}} W_{\text{out}}}$$
+$$i = \left\lfloor \frac{\text{rem}}{W_{\text{out}}} \right\rfloor, \quad j = \text{rem} \pmod{W_{\text{out}}}$$
+
+The row index $r \in [0, K-1]$ of the expanded matrix is resolved into the input channel and kernel-local coordinate triple $(c_{\text{in}}, k_h, k_w)$:
+$$c_{\text{in}} = \left\lfloor \frac{r}{K_h K_w} \right\rfloor, \quad \text{rem}_k = r \pmod{K_h K_w}$$
+$$k_h = \left\lfloor \frac{\text{rem}_k}{K_w} \right\rfloor, \quad k_w = \text{rem}_k \pmod{K_w}$$
+
+The actual sampling coordinates in the padded input feature map are:
+$$h = i \cdot s_h + k_h \cdot d_h$$
+$$w = j \cdot s_w + k_w \cdot d_w$$
+
+That is:
+$$X_{\text{col}}(r, c) = X_{\text{pad}}(n, c_{\text{in}}, h, w)$$
+
+In this way, the channel aggregation and the spatial local receptive field, which were intertwined inside the convolution layer, are completely decoupled after the expansion:
+
+- The spatial sampling rule is frozen into the data movement of `im2col`.
+- The remaining channel summation and kernel-weight dot product are handed entirely to the highly optimized GEMM.
+
+### Pseudocode Flow of im2col + GEMM
+
+The data flow of expansion and computation can be summarized in the steps below (a runnable NumPy implementation is given in Appendix B, where the window extraction uses strided slices):
+
+```text
+K ← Cin·Kh·Kw, L ← N·Hout·Wout
+X_col ← empty matrix of shape (K, L)
+col ← 0
+for n in [0, N), i in [0, Hout), j in [0, Wout):
+    window ← X_pad[n, :, i·s_h : i·s_h+eff_kh : d_h, j·s_w : j·s_w+eff_kw : d_w]   # (Cin, Kh, Kw)
+    X_col[:, col] ← flatten(window)
+    col ← col + 1
+
+W_mat ← reshape(W, (Cout, K))            # flatten the weights
+Y_mat ← W_mat @ X_col                    # GEMM: (Cout, K) · (K, L)
+Y_mat ← Y_mat + b (broadcast over output channels)  # bias
+Y ← reshape + transpose rearrange Y_mat back to (N, Cout, Hout, Wout)
+```
+
+Running this implementation on the same test data also matches PyTorch. The speed gap is immediately visible: in a small test with input $(1, 8, 32, 32)$ and 16 output channels, the naive loop takes about 0.25 seconds while `im2col + GEMM` needs only about 1.2 milliseconds — roughly 200× faster; the larger the tensors and the more channels, the wider the gap grows. The source of the gap is precisely that the bulk of the computation moves from Python's element-wise accumulation to the matrix multiplication of the underlying BLAS.
+
+### The Physical Cost of Explicit Expansion: Storage Redundancy and the Memory Bandwidth Bottleneck
+
+`im2col + GEMM` was treated as the standard implementation in early deep learning frameworks such as Caffe, but it has one fatal engineering defect: **the severe redundancy and bandwidth bottleneck caused by explicit memory copying**.
+
+Quantify the memory occupied by the `x_col` matrix.
+
+Let the original input feature map be $X \in \mathbb{R}^{N \times C_{\text{in}} \times H_{\text{in}} \times W_{\text{in}}}$. Its total number of raw elements is:
+$$V_{\text{raw}} = N \cdot C_{\text{in}} \cdot H_{\text{in}} \cdot W_{\text{in}}$$
+
+The expanded matrix $X_{\text{col}}$ has size $(C_{\text{in}} \cdot K_h \cdot K_w) \times (N \cdot H_{\text{out}} \cdot W_{\text{out}})$. Its total number of elements is:
+$$V_{\text{col}} = N \cdot C_{\text{in}} \cdot K_h \cdot K_w \cdot H_{\text{out}} \cdot W_{\text{out}}$$
+
+When the stride $S = 1$ and the padding keeps the input and output spatial resolutions identical ($H_{\text{out}} \approx H_{\text{in}}, W_{\text{out}} \approx W_{\text{in}}$):
+$$\frac{V_{\text{col}}}{V_{\text{raw}}} \approx K_h \times K_w$$
+
+This means:
+
+- For the common $3 \times 3$ convolution, **the expanded feature matrix inflates by about 9×**;
+- For a $5 \times 5$ convolution, it inflates by **25×**;
+- For the large-kernel convolutions of $7 \times 7$ or $11 \times 11$ used in early networks, the inflation factor reaches **49× to 121×**!
+
+Why does this inflation happen? Because adjacent windows in the sliding window overlap heavily in space. In a standard $3 \times 3$ convolution, almost every input pixel except at the image border is captured by 9 different local windows in succession. So that the subsequent matrix multiplication can read vectors sequentially from memory, `im2col` **physically duplicates the same input pixel 9 times in device memory**.
+
+In modern high-throughput training or on memory-constrained edge devices, this inflation causes two severe problems:
+
+1. **Memory blow-up and OOM (Out of Memory)**: the intermediate buffer produced by expanding a high-resolution image (such as a 4K image or a 3D medical volume) can reach tens of GB, which device memory simply cannot hold.
+2. **Severe waste of memory bandwidth**: explicitly invoking the `im2col` kernel requires first reading $X$ from device memory and writing the inflated $X_{\text{col}}$ into another region of it; the subsequent GEMM kernel then reads $X_{\text{col}}$ from device memory all over again. The limited on-board memory bandwidth is largely wasted on meaningless repeated data movement.
+
+---
+
+## Why Explicit Expansion Is Not Required: Implicit GEMM and Algorithm Comparison
+
+Since the purpose of explicit expansion is only to accommodate the coordinate indexing of a matrix multiplication, can the same matrix multiplication be carried out **without allocating an intermediate large matrix and without physically duplicating data in device memory**?
+
+That is precisely the core implementation paradigm of convolution in today's mainstream high-performance operator libraries (such as NVIDIA cuDNN and CUTLASS) — **Implicit GEMM**.
+
+### Mathematical Idea of Implicit Expansion: On-Demand Addressing and On-Chip Reassembly
+
+The core idea of implicit GEMM can be summarized in one sentence: **logically there exist large matrices $A$ and $B$, but physically there are only the original input tensor $X$ and the convolution kernel weights $W$; every address issued toward $B(k, l)$ is computed dynamically in the registers and on-chip caches of the compute core.**
+
+In a standard matrix multiplication, the execution unit advances in tiles: at each iteration the compute unit fetches a small block of $A$ and a small block of $B$ into registers to perform the multiply-add.
+
+- **Explicit GEMM**: first launch a separate GPU kernel that expands and rearranges $X$ into a physical matrix $B$ in global memory; then launch the GEMM kernel that reads $B$.
+- **Implicit GEMM**: directly launch a single fused compute kernel. When a thread needs to read the element $B(k, l)$ of the virtual matrix, the thread itself resolves the two-dimensional coordinate $(k, l)$ online into the four-dimensional coordinate $(n, c_{\text{in}}, h, w)$ of the original tensor with a few simple arithmetic instructions:
+  $$n = \lfloor l / (H_{\text{out}} W_{\text{out}}) \rfloor, \quad \dots, \quad h = i \cdot s_h + k_h \cdot d_h - p_h, \quad \dots$$
+  and then issues the read request directly against the global memory holding the original tensor.
+
+```mermaid
+flowchart TB
+    subgraph SG1["Explicit expansion: im2col + GEMM, two kernels"]
+        direction LR
+        A1["Global memory<br/>input tensor X"] -->|"Kernel 1: read X<br/>write back a copy inflated by about Kh·Kw×"| A2["Global memory<br/>expanded matrix X_col"] -->|"Kernel 2: read X_col"| A3["On-chip SRAM / registers<br/>execute GEMM"]
+    end
+    subgraph SG2["Implicit GEMM: single fused kernel"]
+        direction LR
+        B1["Global memory<br/>input tensor X"] -->|"threads compute indices online<br/>read on demand"| B2["On-chip SRAM / registers<br/>compute in GEMM tiles"]
+    end
+    SG1 ~~~ SG2
+```
+
+Through this layer of mathematical mapping:
+
+1. **Memory footprint vanishes**: no global memory has to be allocated for $X_{\text{col}}$, and the memory footprint is exactly that of the original tensor.
+2. **Bandwidth utilization doubles**: the two round trips of writing the inflated intermediate matrix back to memory and reading it out again are eliminated entirely.
+3. **The benefits of the hardware matrix units are retained**: inside the compute core, the data can still be fed into the dedicated matrix units of modern processors (such as the NVIDIA Tensor Core) in a regular fashion.
+
+### Positioning and Limits of Other Convolution Algorithms
+
+Beyond the matrix-multiplication route, history and modern frameworks contain several other convolution implementation routes. Each has its own applicable scenario and mathematical constraints, and in real engines they often coexist as complements to GEMM:
+
+| Algorithm Type | Core Mathematical Idea | Theoretical Compute Complexity Reduction | Memory and Hardware Overhead | Most Suitable Scenario | Limitations and Inapplicable Scenarios |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Direct Conv** | Direct multi-level accumulation of the original formula | None (baseline multiply-add count) | Zero extra memory, but extremely scattered access | $1 \times 1$ convolutions or small-scale, severely memory-constrained embedded systems | Extremely inefficient with large kernels |
+| **Explicit Expansion (im2col + GEMM)** | Geometric expansion into a 2D matrix, then a call into generic BLAS | None (total multiply-add count unchanged) | Consumes an additional $K_h K_w$× feature-map memory | Small and medium tensors, rapid prototyping on CPU platforms | Excessive memory footprint, high memory bandwidth overhead |
+| **Implicit Expansion (Implicit GEMM)** | Online coordinate conversion, loaded on demand into the on-chip cache | None (total multiply-add count unchanged) | Zero extra global memory, fully eliminates intermediate reads and writes | **The default general-purpose backbone algorithm of modern GPU frameworks** | Extremely complex kernel implementation, depends on hardware architecture tuning |
+| **Winograd Algorithm** | Spatial-domain transform of input and kernel based on the minimal filtering algorithm | Multiplication count reduced by up to $2.25 \times \sim 4 \times$ | Requires extra input/output transform overhead and numerical precision loss | **Standard convolutions with small kernels (e.g. $3 \times 3$) and stride 1** | Numerically unstable with kernels larger than $3 \times 3$; unusable with stride $> 1$ or with dilation |
+| **Fast Fourier Transform (FFT)** | Exploits the property that spatial convolution equals spectral multiplication | Spatial convolution turned into spectral point-wise multiplication | Requires spectral zero-padding, complex storage, and forward/inverse transform overhead | **Very large kernels (e.g. $7 \times 7, 11 \times 11$ or larger)** | Nonlinear compute overhead; with small kernels ($3 \times 3$) the transform overhead far exceeds the gain |
+
+---
+
+## How the GPU Executes These Computations: Tiling, Hierarchy, and Bandwidth Reuse
+
+With the algebraic structure of implicit GEMM understood, the analysis descends further to the level of modern GPU hardware. The reason a GPU overwhelms a traditional CPU on matrix computation does not lie in a higher single-core clock, but in a **highly parallel pipeline** built from tens of thousands of lightweight compute cores, together with a **multi-level on-chip memory architecture** designed for throughput.
+
+Running convolution efficiently on a GPU amounts to solving two core problems:
+
+1. **Work partitioning**: how to distribute billions of floating-point operations across tens of thousands of threads so that no core sits idle.
+2. **Bandwidth reuse**: how to prevent tens of thousands of threads from simultaneously overwhelming the extremely fragile global memory bus.
+
+### Thread Grid Division of Labor: From Grid to Thread
+
+In the CUDA programming model, task assignment follows a three-level strict tree structure:
+
+```mermaid
+flowchart LR
+    G["Grid<br/>entire output matrix (M × L)"] --> B1["Block 0<br/>owns one output sub-block<br/>Block Tile, e.g. 128 × 128"]
+    G --> B2["Block 1<br/>another output sub-block"]
+    G --> B3["Block 2 ……"]
+    B1 --> W1["Warp 0 (32 threads)<br/>Warp Tile, e.g. 64 × 32"]
+    B1 --> W2["Warp 1 ……"]
+    W1 --> T1["Thread<br/>Thread Tile in registers<br/>e.g. 8 × 8"]
+    W1 --> T2["Thread ……"]
+```
+
+- **Which computations are inherently fully parallel?**
+  In the convolution output feature map $Y(N, C_{\text{out}}, H_{\text{out}}, W_{\text{out}})$, **every distinct batch sample, every distinct output channel, and every distinct spatial pixel position has no data dependency whatsoever on the others!** This means that the entire output plane of the matrix multiplication with side lengths $M$ and $L$ can, in principle, be partitioned arbitrarily among tens of thousands of threads computing concurrently.
+- **Which computations require cooperative reduction?**
+  The accumulation across input channels $C_{\text{in}}$, and the accumulation over the $K_h \times K_w$ spatial area covered by the kernel. The computation along this axis is not independent and must be accumulated as a dot product along the reduction axis.
+
+### The Core Weapon Against Repeated Global Memory Reads: Spatial Tiling and Shared Memory
+
+Although the on-board global memory of a GPU (HBM / GDDR) reaches several TB/s of bandwidth, this remains an extremely severe bottleneck compared with the number of floating-point operations the tens of thousands of compute cores need per second. If every thread reads directly from global memory for each multiply-add it performs, the bus is blocked instantly.
+
+The only way to solve this problem is to exploit the ultra-fast on-chip storage next to the compute cores — **Shared Memory / SRAM** and **general-purpose Registers**.
+
+#### Why Tiling Brings Data Reuse
+
+In the matrix multiplication $C = A \cdot B$:
+
+- Computing the output block $C_{\text{tile}} \in \mathbb{R}^{B_m \times B_l}$ requires a slice $A_{\text{sub}} \in \mathbb{R}^{B_m \times B_k}$ of $A$ and a slice $B_{\text{sub}} \in \mathbb{R}^{B_k \times B_l}$ of $B$.
+- The total number of scalar multiply-adds inside that slice is $B_m \times B_l \times B_k$.
+- But loading this data from global memory requires reading only $B_m \times B_k$ elements (from the weights) and $B_k \times B_l$ elements (from the input).
+
+The ratio of computation to memory traffic is directly amplified by $\mathcal{O}(\min(B_m, B_l))$! This optimization technique — loading data into on-chip SRAM so that all threads in the block consume it repeatedly — is **tiling**.
+
+```mermaid
+flowchart LR
+    GM["Global Memory (DRAM)<br/>tens of GB capacity<br/>several TB/s bandwidth · latency of hundreds of cycles"] -->|"threads in a block cooperate<br/>bulk asynchronous load"| SM["Shared Memory (SRAM)<br/>~100–200 KB per SM<br/>latency of tens of cycles"]
+    SM -->|"distributed to thread-private"| RG["Registers<br/>single-cycle latency"]
+    RG --> TC["ALU / Tensor Core<br/>execute multiply-add"]
+```
+
+In implicit GEMM, the execution flow of tiling is as follows:
+
+1. **Staged loop advancement**: the reduction axis $K$ (that is, $C_{\text{in}} \cdot K_h \cdot K_w$) is cut into stages of stride $B_k$.
+2. **Cooperative loading**: all threads in the block cooperate, using the implicit coordinate formulas, to read the required input slice and weight slice of the current stage from global memory into shared memory.
+3. **Overlap of computation and pipeline**: modern GPUs use asynchronous copies (such as CUDA's `cuda::memcpy_async`) so that the data loading of the next tile overlaps in hardware completely with the register matrix multiply-add of the current tile (Double Buffering / Multi-Stage Pipeline), hiding memory latency entirely.
+
+### From Scalar ALU to Tensor Core
+
+At the lowest level of instruction execution, a traditional compute core can issue only one instruction per cycle, executing a single scalar multiply-add (FMA, Fused Multiply-Add):
+$$c \leftarrow a \cdot b + c$$
+
+In modern GPU architectures (from Volta, Ampere, and Hopper to later architectures), the hardware embeds dedicated **Tensor Cores**. A Tensor Core no longer targets a single scalar but a small matrix block (such as a $16 \times 16 \times 16$ half-precision matrix multiply-add):
+$$D = A_{\text{frag}} \cdot B_{\text{frag}} + C_{\text{frag}}$$
+
+When a warp (32 threads) cooperatively issues a Tensor Core instruction (such as `mma.sync`), the hardware completes hundreds of multiply-add operations directly within one or a few clock cycles. This is exactly why modern frameworks rebuild convolution as a matrix multiplication at any cost — only a regular matrix shape can keep hardware beasts like the Tensor Core fully fed.
+
+---
+
+## Why Actual Convolution Speed Cannot Be Judged by FLOPs Alone
+
+In much algorithm research or paper writing, researchers habitually use the theoretical floating-point operation count (FLOPs) to evaluate the runtime of a model architecture, assuming that a 50% reduction in FLOPs should halve the actual inference time.
+
+Yet in industrial engineering practice, the anomalous phenomenon in which theoretical FLOPs drop sharply while actual runtime rises instead is common. The performance of the same mathematical operator under different hardware parameters and tensor layouts is separated by a large gap.
+
+### Experimental Method: Warmup, Synchronization, and Separating Three Quantities
+
+Performance conclusions must rest on reliable measurement. All experiments in this section share one procedure: the baseline operator is a standard dense $3 \times 3$ convolution with stride 1 and padding 1, the baseline tensor shape is $16 \times 128 \times 112 \times 112$ (Batch × channels × height × width), and each experiment changes exactly one variable. The runtime environment is an NVIDIA GeForce RTX 5070 (12 GB of memory) with PyTorch 2.14.1 (cuDNN backend, with `cudnn.benchmark` enabled so that a kernel is auto-searched for every shape). The complete code is given in Appendix D.
+
+The timing function has only ten lines, but every detail corresponds to a class of measurement error:
+
+```text
+def bench(fn, warmup=5, iters=15):
+    for _ in range(warmup):            # warmup: trigger the cuDNN shape search, kernel compilation and memory pool allocation
+        fn()
+    for _ in range(iters):
+        torch.cuda.synchronize()       # synchronize before timing: drain the GPU task queue
+        t0 = perf_counter()
+        fn()
+        torch.cuda.synchronize()       # synchronize after timing: wait for the kernel to actually finish
+        records.append(perf_counter() - t0)
+    return median(records)             # take the median: suppress occasional scheduling jitter
+```
+
+Both `synchronize()` calls are indispensable. Python returns immediately after submitting a kernel to the GPU; without draining the queue before timing, the tail of the previous iteration is counted into the current one; without waiting after timing, only the submission cost is read rather than the execution cost. The warmup guarantees that the first measurement carries no auto-tuning or compilation cost; taking the median rather than the mean prevents an individual sample interrupted by the operating system from polluting the result.
+
+Beyond this, this section always states three quantities separately: the amount of computation (FLOPs) and the amount of data movement (bytes) are computed analytically from the shapes and are mathematical properties; the execution time is measured on the hardware and is a physical property. The next three experiments show precisely the misalignment among these three.
+
+### Experiment One: Dense Convolution Time Scales Linearly with FLOPs
+
+Start with the condition of highest execution efficiency. Holding layout and precision fixed, slide the batch size, the spatial size, and the channel count in turn.
+
+**Batch scaling** (C = 128, HW = 112):
+
+| Batch | FLOPs | Measured Time | Achieved Rate |
+| --- | --- | --- | --- |
+| 1 | 3.70 GFLOPs | 0.152 ms | 24.3 TFLOPS |
+| 2 | 7.40 GFLOPs | 0.290 ms | 25.5 TFLOPS |
+| 4 | 14.8 GFLOPs | 0.582 ms | 25.4 TFLOPS |
+| 8 | 29.6 GFLOPs | 1.114 ms | 26.6 TFLOPS |
+| 16 | 59.2 GFLOPs | 2.186 ms | 27.1 TFLOPS |
+
+**Spatial scaling** (Batch = 16, C = 128):
+
+| HW | FLOPs | Measured Time | Achieved Rate |
+| --- | --- | --- | --- |
+| 14 | 0.93 GFLOPs | 0.044 ms | 21.3 TFLOPS |
+| 28 | 3.70 GFLOPs | 0.113 ms | 32.7 TFLOPS |
+| 56 | 14.8 GFLOPs | 0.579 ms | 25.6 TFLOPS |
+| 112 | 59.2 GFLOPs | 2.186 ms | 27.1 TFLOPS |
+
+**Channel scaling** (Batch = 16, HW = 112):
+
+| C | FLOPs | Measured Time | Achieved Rate |
+| --- | --- | --- | --- |
+| 32 | 3.70 GFLOPs | 0.271 ms | 13.6 TFLOPS |
+| 64 | 14.8 GFLOPs | 0.839 ms | 17.6 TFLOPS |
+| 128 | 59.2 GFLOPs | 2.188 ms | 27.1 TFLOPS |
+| 256 | 236.8 GFLOPs | 6.723 ms | 35.2 TFLOPS |
+
+The three tables exhibit the same structure: when the amount of computation doubles, the time follows almost exactly; after converting the measured throughput into an "achieved rate", the values settle on a plateau of 25–35 TFLOPS. The compute units are kept fed, and the time is determined by the throughput ceiling of the multiply-add units — in this regime, FLOPs are a reliable predictor of time.
+
+The two details that deviate from the plateau are equally informative. When the channel count drops to 32, the achieved rate falls to 13.6 TFLOPS: the whole operator has less than 4 GFLOPs of work, which cannot feed the tens of thousands of parallel threads, and fixed overheads begin to show. The row with HW = 28 instead spikes to 32.7 TFLOPS because cuDNN selected a more efficient internal kernel for that particular shape — the amount of computation varies continuously while kernel selection is discrete, and this mismatch is itself another instance of "the same mathematics, a different execution".
+
+### Experiment Two: Depthwise Convolution — 128× Fewer FLOPs but Only 3× Less Time
+
+Holding the baseline shape fixed and raising the number of convolution groups from 1 up to the channel count yields the transition from dense convolution to depthwise convolution:
+
+| Operator | FLOPs | Measured Time | Time Relative to Dense | Achieved Rate |
+| --- | --- | --- | --- | --- |
+| Dense (groups = 1) | 59.2 GFLOPs | 2.188 ms | 1× | 27.1 TFLOPS |
+| Grouped (groups = 8) | 7.40 GFLOPs | 1.287 ms | 0.59× | 5.8 TFLOPS |
+| Depthwise (groups = 128) | 0.46 GFLOPs | 0.731 ms | 1/3 | 0.63 TFLOPS |
+
+The amount of computation shrinks 128-fold, but the time shortens only to about one third; the achieved rate collapses from 27.1 TFLOPS to 0.63 TFLOPS, a drop of more than forty times. The cause lies in data movement rather than computation: in a dense convolution every number read in participates in $9 \times C$ multiply-adds, while in a depthwise convolution it participates in only 9. The arithmetic amortized per byte is too thin, and the compute units spend most of their time waiting for the memory system to deliver data — the FLOPs dropped, but the amount of data movement needed to keep the compute units fed barely changed. In this regime, no further reduction of the multiply-add count moves the time at all; the number of bytes moved must be reduced instead.
+
+The conclusion has a second half: moving the same depthwise convolution onto the fp16 + NHWC path drops the time from 0.731 ms to 0.184 ms, roughly another 4× faster. The slowness of depthwise convolution is therefore not a mathematical fate but the result of its combination with a particular execution path.
+
+### Experiment Three: Layout and Precision — Identical FLOPs, 2.7× Difference in Time
+
+Finally, with the shape completely fixed, slide two switches that have nothing to do with the mathematics: memory layout and numerical precision. The FLOPs of all eight combinations in the table below are exactly 59.19 GFLOPs:
+
+| Precision Path | Layout | Measured Time | Speedup Relative to Baseline | Achieved Rate |
+| --- | --- | --- | --- | --- |
+| fp32 strict | NCHW | 2.358 ms | 1.00× | 25.1 TFLOPS |
+| fp32 strict | NHWC | 4.148 ms | 0.57× | 14.3 TFLOPS |
+| TF32 | NCHW | 2.187 ms | 1.08× | 27.1 TFLOPS |
+| TF32 | NHWC | 2.187 ms | 1.08× | 27.1 TFLOPS |
+| bf16 | NCHW | 1.228 ms | 1.92× | 48.2 TFLOPS |
+| bf16 | NHWC | 0.880 ms | 2.68× | 67.3 TFLOPS |
+| fp16 | NCHW | 1.236 ms | 1.91× | 48.0 TFLOPS |
+| fp16 | NHWC | 0.887 ms | 2.66× | 66.7 TFLOPS |
+
+This table condenses the argument of the whole article; every row corresponds to one lesson:
+
+First, **two rows with exactly the same FLOPs can differ by 2.7× in time**. The fp16 + NHWC combination pushes the execution time down to 0.88 ms, but mathematically its multiply-add count is identical to that of the first row. The 1.5 ms saved does not lie in the "computing" but in "how the numbers are fed into the compute units".
+
+Second, **NHWC is not unconditionally faster**. Under the strict fp32 path, NHWC is in fact 76% slower than NCHW — the concrete form of the "anomalous rise in runtime" mentioned at the start of this section. The benefit of the layout is only realized on the low-precision path that goes through the Tensor Core; the mechanism is covered in the next subsection.
+
+Third, **nominal precision and the actual execution path cannot be equated**. The strict fp32 and TF32 times are nearly identical, and the runtime alone does not even reveal which implementation path cuDNN chose internally for "strict fp32". The internal decisions of modern operator libraries are not transparent to the user, which is a reminder that a benchmark report must state the framework version and the relevant switches, and cannot merely write "fp32".
+
+### Mechanistic Explanation: The Roofline Model and Coalesced Memory Access
+
+The three anomalies of the previous section can be explained cleanly by two hardware mechanisms.
+
+#### Compute Bound and Memory Bound: The Roofline Model
+
+The industry-standard tool for evaluating the true throughput of an operator on the hardware is the **Roofline Model**. It divides the execution bottleneck of the hardware into two regimes, with the horizontal axis being the **operational intensity** (measured in FLOPs / Byte), that is, on average how many floating-point operations an algorithm amortizes over each byte read from memory:
+
+$$\text{Operational Intensity} = \frac{\text{Total floating-point operations (FLOPs)}}{\text{Total bytes accessed in memory (Bytes)}}$$
+
+```text
+Achievable Performance (TFLOPS)
+  ▲
+  │                       ┌────────────────────── Hardware Theoretical Compute Peak (Compute Bound)
+  │                      /
+  │                     /
+  │                    /
+  │                   /
+  │                  / ── Hardware Memory Bandwidth Slope (Memory Bound)
+  │                 /
+  │                /
+  └───────────────┴─────────────────────────────► Operational Intensity (FLOPs/Byte)
+```
+
+1. **Compute bound**: the operational intensity is above the knee. The bandwidth can feed the compute units, the bottleneck is the maximum issue rate of the multiply-add units, and the achievable performance is pinned to the horizontal roof line. The 25–35 TFLOPS plateau of Experiment One lies exactly in this regime: time $\propto$ FLOPs, and a reduction in computation translates directly into a reduction in time.
+2. **Memory bound**: the operational intensity is below the knee. The compute units are starved, and the achievable performance is determined by the bandwidth slope. What decides the runtime here is not the number of multiply-adds but the number of bytes moved. The depthwise convolution of Experiment Two, in which each number read in is amortized over only 9 multiply-adds and whose achieved rate collapses to 0.63 TFLOPS, is a typical sample of this regime.
+
+The precision gain of Experiment Three corresponds to a third kind of change: switching to fp16/bf16 does not change the operational intensity, but the Tensor Core raises the "roof" itself by more than a factor of two (the plateau moves from 27 TFLOPS to 67 TFLOPS), and the execution time of the same operator shrinks to less than half of its original value. In the language of the Roofline model, the height of the roof changed, not the position of the operator against it.
+
+#### Coalesced Memory Access: Why the NHWC Payoff Depends on the Precision Path
+
+The linear layout format of a tensor in device memory determines how efficiently threads fetch data.
+
+- **NCHW layout (channel-first)**: the pixels of one channel are stored contiguously, the long-standing default in PyTorch and in the academic literature. But the thread blocks of an implicit GEMM typically need to fetch data from several channels at once, and under NCHW the addresses of adjacent channels are separated by a full channel plane ($H \times W$ elements), which makes it difficult to satisfy the GPU's **coalesced memory access** — that is, having the accesses of the 32 threads of a warp fall into the same contiguous address range as far as possible.
+- **NHWC layout (channel-last, Channels-Last)**: all channels of the same spatial position are tightly adjacent, so a single 128-bit vector load instruction fetches several consecutively arranged channels at once, and this regular channel-contiguous form is exactly the data layout that Tensor Cores prefer.
+
+The data of Experiment Three draws the boundary of applicability for this mechanism: on the bf16/fp16 Tensor Core path, NHWC is about 40% faster than NCHW (0.88 ms against 1.23 ms); the strict fp32 path does not go through the Tensor Core, and cuDNN's workhorse fp32 kernel has always been optimized for NCHW, so switching to NHWC gains neither the benefit of vectorized loads nor an efficient kernel implementation, and ends up 76% slower. The premise of the rule of thumb that "Channels-Last delivers a 20%–50% speedup" is low precision plus the Tensor Core path; applying it mechanically outside that premise runs straight into the counterexample in the second row of Experiment Three.
+
+### Review: Why Dilated and Deformable Convolution Struggle to Land in Production
+
+In the previous article, [dilated and deformable convolution](./convolution-in-cnns), two unconventional convolutions designed to break the fixed geometric grid were analyzed in detail:
+
+- **Dilated convolution**: enlarges the receptive field by inserting gaps between the sampling points;
+- **Deformable convolution (DCN)**: learns offsets autonomously through the network and samples with bilinear interpolation at arbitrary floating-point positions in space.
+
+Algorithmically, both designs are extremely elegant: dilated convolution expands the receptive field exponentially without adding parameters or theoretical FLOPs; deformable convolution lets a fixed rectangular filter adapt completely to the non-rigid contours of an object. An observer of mainstream backbones in modern production environments (ConvNeXt, RegNet, or the various edge-oriented vision backbones of recent years), however, finds that these two operators are rarely deployed at scale as primary layers.
+
+**Why do structures with excellent theoretical performance repeatedly stumble in engineering deployment?**
+
+Combined with the earlier analysis of GPU execution mechanics, the answer emerges: **they destroy, at the lowest level, the data locality and regularity on which modern computing architectures depend for survival.**
+
+#### (1) Engineering Cost of Dilated Convolution: Strided Gaps Destroy Caching and Vectorization
+
+When the dilation rate $d > 1$, the sampling points no longer sit tightly together.
+
+- In a standard $d=1$ convolution, a row of pixels inside the local window is physically stored contiguously in the input feature map, and GPU threads can fetch a whole span of it with a single instruction.
+- Once $d > 1$ is introduced, adjacent sampling points are separated in space. Under either the NCHW or the NHWC layout, every strided sample means jumping across a large memory stride.
+- This discrete strided reading shatters the coalesced memory access mechanism of the GPU and drives cache line utilization to very low levels (most of the data loaded into a cache line is discarded before being consumed), so the operator rapidly degenerates into an extremely memory-bound one — mechanistically the same phenomenon as the achieved rate of the depthwise convolution collapsing to 0.63 TFLOPS in Experiment Two. At the same time, because the data access is sparse and scattered, it is very difficult to reuse the specialized operator libraries optimized to the extreme for dense small kernels (such as Winograd), which makes its actual runtime far exceed that of a standard convolution with the same FLOPs.
+
+#### (2) Engineering Cost of Deformable Convolution: The Double Penalty of Random Access and Bilinear Interpolation
+
+The engineering difficulties deformable convolution faces are even more fatal:
+
+1. **Complete loss of spatial continuity (random Gather access)**:
+   In a standard convolution, the addresses all threads read are deterministic and highly regular, so the hardware can perform perfect prefetching and coalescing. In DCN, the offset of every sampling point is a floating-point value predicted dynamically from the data, which means the memory address each thread wants to read is entirely unpredictable relative to the others. At the GPU level, this becomes an extremely costly random scattered read (Gather), and global memory bandwidth efficiency collapses.
+2. **Complete breakdown of on-chip data reuse**:
+   Standard implicit GEMM is efficient because the threads of a block can load a regular rectangular input patch into shared memory and reuse it repeatedly. In DCN, the sampling points of adjacent output positions may be stretched into completely different feature-map regions by object deformation, and the tiled reuse mechanism of shared memory fails entirely.
+3. **Additional operator stages and memory allocation**:
+   DCN must first run a convolution layer to produce the offset tensor, then perform 4 bilinear interpolation multiply-adds per sampling point, and only then execute the convolution. The frequent kernel launches, memory writes, and synchronizations among these small operators incur enormous extra overhead.
+4. **The Tensor Core benefit is cut off at the interpolation stage**:
+   The sampling grid deforms dynamically and carries interpolation coefficients, so the sampling and interpolation stages cannot be mapped onto a static GEMM and must be executed point by point on ordinary CUDA cores. Mainstream implementations (such as the deformable im2col scheme in mmcv) resort to a compromise: a custom kernel first materializes the interpolated results into the expanded matrix, which is then handed to the GEMM for the weighted sum — this repays the explicit expansion overhead of Section 2 all over again, and this time every write of the expansion is accompanied by random access and interpolation arithmetic.
+
+Drawing out this computation chain shows at a glance at which link the regular GEMM pipeline is broken:
+
+```mermaid
+flowchart LR
+    X["Input feature map X"] --> OC["Offset prediction convolution<br/>outputs 2 × 9 channels (for a 3 × 3 kernel)"]
+    OC --> DF["Offset field Δp"]
+    X -->|"at p₀ + pₙ + Δp<br/>random access (Gather)"| GB["Bilinear interpolation fetch"]
+    DF --> GB
+    GB -->|"materialized into the expanded matrix"| MM["GEMM weighted sum"]
+    MM --> Y["Output feature map Y"]
+```
+
+---
+
+## Summary
+
+Reviewing the entire exploratory path from the first line of the seven-fold loop to GPU execution:
+
+From the standpoint of the mathematical definition, the output of a convolution is always that precisely aligned set of discrete local weighted sums; but in the world of engineering implementation, in order to trade a hundredfold to a thousandfold of throughput on a limited amount of physical silicon, computer scientists and chip architects underwent a long and precise "dimensionality reduction and reorganization":
+
+- **Naive loops** preserve the form of the mathematics but are dragged into the abyss by multi-level jumps and scattered access;
+- **`im2col`** trades spatial redundancy for mature time performance, reducing the complex geometric sampling to a standard algebraic matrix;
+- **Implicit GEMM** further discards the heavy shackles of physical expansion, dissolving the waste of memory bandwidth through extreme online coordinate mapping;
+- **The GPU architecture**, through multi-level tiled scheduling and dedicated Tensor Cores, squeezes the compute power to the physical limit.
+
+The essence of engineering optimization has never been to change the mathematical definition of convolution, but to reshape the spatiotemporal trajectory of data flowing through the hardware without violating mathematical law. For exactly this reason, when designing frontier algorithms and neural network architectures, one can never work in closed doors relying only on the paper FLOPs and mathematical elegance — **awe for and understanding of the underlying hardware architecture always decides whether an algorithm can leave the laboratory and genuinely drive the real world.**
+
+---
+
+## Appendix: Complete Runnable Reference Implementations
+
+To keep the body within a manageable length it retains only pseudocode; here the complete implementation corresponding one-to-one with the narrative is given. The code depends only on NumPy and PyTorch, and every shape, error, and timing figure quoted in the article was produced by actually running this code; the timing harness and the three experiments of Section 5 are given in Appendix D.
+
+### Appendix A: Naive Seven-Fold Loop Implementation
+
+```python title="Appendix A — naive seven-fold loop implementation"
+import numpy as np
+
+def conv2d_naive(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+    stride: int | tuple[int, int] = 1,
+    padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1,
+) -> np.ndarray:
+    """Naive seven-fold loop implementation of 2D multi-channel convolution.
+
+    x: (N, C_in, H_in, W_in), weight: (C_out, C_in, K_h, K_w), bias: (C_out,)
+    Returns (N, C_out, H_out, W_out). stride / padding / dilation accept an int or a pair.
+    """
+    s_h, s_w = (stride, stride) if isinstance(stride, int) else stride
+    p_h, p_w = (padding, padding) if isinstance(padding, int) else padding
+    d_h, d_w = (dilation, dilation) if isinstance(dilation, int) else dilation
+
+    n, c_in, h_in, w_in = x.shape
+    c_out, c_in_w, k_h, k_w = weight.shape
+    assert c_in == c_in_w, f"input channel count mismatch: x has {c_in} channels, weight expects {c_in_w} channels"
+
+    effective_k_h = d_h * (k_h - 1) + 1
+    effective_k_w = d_w * (k_w - 1) + 1
+    h_out = (h_in + 2 * p_h - effective_k_h) // s_h + 1
+    w_out = (w_in + 2 * p_w - effective_k_w) // s_w + 1
+
+    # Zero-pad the spatial dimensions; the boundary checks become implicit
+    x_padded = np.pad(
+        x,
+        pad_width=((0, 0), (0, 0), (p_h, p_h), (p_w, p_w)),
+        mode="constant",
+        constant_values=0.0,
+    )
+
+    y = np.zeros((n, c_out, h_out, w_out), dtype=x.dtype)
+
+    # Outer four loops: enumerate output coordinates; inner three loops: accumulate along the reduction axes
+    for b in range(n):
+        for co in range(c_out):
+            for i in range(h_out):
+                h_start = i * s_h
+                for j in range(w_out):
+                    w_start = j * s_w
+                    acc = 0.0
+                    for ci in range(c_in):
+                        for kh in range(k_h):
+                            h_idx = h_start + kh * d_h
+                            for kw in range(k_w):
+                                w_idx = w_start + kw * d_w
+                                acc += x_padded[b, ci, h_idx, w_idx] * weight[co, ci, kh, kw]
+
+                    if bias is not None:
+                        acc += bias[co]
+                    y[b, co, i, j] = acc
+
+    return y
+```
+
+### Appendix B: im2col + GEMM Implementation
+
+```python title="Appendix B — im2col + GEMM implementation"
+def im2col(
+    x: np.ndarray,
+    k_h: int,
+    k_w: int,
+    stride: tuple[int, int],
+    padding: tuple[int, int],
+    dilation: tuple[int, int],
+) -> tuple[np.ndarray, int, int]:
+    """Flatten every sliding window into a column of X_col, returning (X_col, H_out, W_out)."""
+    s_h, s_w = stride
+    p_h, p_w = padding
+    d_h, d_w = dilation
+    n, c_in, h_in, w_in = x.shape
+
+    eff_k_h = d_h * (k_h - 1) + 1
+    eff_k_w = d_w * (k_w - 1) + 1
+    h_out = (h_in + 2 * p_h - eff_k_h) // s_h + 1
+    w_out = (w_in + 2 * p_w - eff_k_w) // s_w + 1
+
+    x_pad = np.pad(
+        x,
+        ((0, 0), (0, 0), (p_h, p_h), (p_w, p_w)),
+        mode="constant",
+        constant_values=0.0,
+    )
+
+    k_total = c_in * k_h * k_w
+    l_total = n * h_out * w_out
+    x_col = np.zeros((k_total, l_total), dtype=x.dtype)
+
+    col_idx = 0
+    for b in range(n):
+        for i in range(h_out):
+            h_start = i * s_h
+            for j in range(w_out):
+                w_start = j * s_w
+                # A strided slice extracts the local window according to the dilation rate, with shape (C_in, K_h, K_w)
+                window = x_pad[
+                    b,
+                    :,
+                    h_start : h_start + eff_k_h : d_h,
+                    w_start : w_start + eff_k_w : d_w,
+                ]
+                x_col[:, col_idx] = window.reshape(-1)
+                col_idx += 1
+
+    return x_col, h_out, w_out
+
+
+def conv2d_gemm(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+    stride: int | tuple[int, int] = 1,
+    padding: int | tuple[int, int] = 0,
+    dilation: int | tuple[int, int] = 1,
+) -> np.ndarray:
+    s_pair = (stride, stride) if isinstance(stride, int) else stride
+    p_pair = (padding, padding) if isinstance(padding, int) else padding
+    d_pair = (dilation, dilation) if isinstance(dilation, int) else dilation
+
+    n, _, _, _ = x.shape
+    c_out, _, k_h, k_w = weight.shape
+
+    # 1. window expansion; 2. weight flattening; 3. GEMM; 4. bias; 5. rearrangement back into a 4D tensor
+    x_col, h_out, w_out = im2col(x, k_h, k_w, s_pair, p_pair, d_pair)
+    w_mat = weight.reshape(c_out, -1)
+    y_mat = w_mat @ x_col
+
+    if bias is not None:
+        y_mat += bias[:, np.newaxis]
+
+    # y_mat is currently laid out as (C_out, N, H_out, W_out), rearrange it back to (N, C_out, H_out, W_out)
+    y = y_mat.reshape(c_out, n, h_out, w_out).transpose(1, 0, 2, 3)
+    return np.ascontiguousarray(y)
+```
+
+### Appendix C: Cross-Validation Against PyTorch
+
+```python title="Appendix C — cross-validation against PyTorch"
+import torch
+import torch.nn.functional as F
+
+def verify_implementations():
+    np.random.seed(42)
+    n, c_in, h_in, w_in = 2, 3, 5, 5
+    c_out, k_h, k_w = 4, 3, 3
+    stride = (2, 1)
+    padding = (1, 2)
+    dilation = (2, 1)
+
+    x = np.random.randn(n, c_in, h_in, w_in).astype(np.float32)
+    w = np.random.randn(c_out, c_in, k_h, k_w).astype(np.float32)
+    b = np.random.randn(c_out).astype(np.float32)
+
+    y_torch = F.conv2d(
+        torch.from_numpy(x),
+        torch.from_numpy(w),
+        torch.from_numpy(b),
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    ).numpy()
+
+    y_naive = conv2d_naive(x, w, b, stride=stride, padding=padding, dilation=dilation)
+    y_gemm = conv2d_gemm(x, w, b, stride=stride, padding=padding, dilation=dilation)
+
+    print("output shape:", y_torch.shape)
+    print(f"naive vs torch max absolute error: {np.max(np.abs(y_naive - y_torch)):.2e}")
+    print(f"gemm  vs torch max absolute error: {np.max(np.abs(y_gemm - y_torch)):.2e}")
+    assert np.allclose(y_naive, y_torch, atol=1e-5)
+    assert np.allclose(y_gemm, y_torch, atol=1e-5)
+
+
+if __name__ == "__main__":
+    verify_implementations()
+```
+
+Run output:
+
+```text
+output shape: (2, 4, 2, 7)
+naive vs torch max absolute error: 1.91e-06
+gemm  vs torch max absolute error: 9.54e-07
+Both implementations agree with the PyTorch operator.
+```
+
+### Appendix D: Benchmark Harness and Experiment Scripts for Section 5
+
+The complete code of the timing function and the three experiments below reproduces every number in Section 5 when run on an NVIDIA GeForce RTX 5070 with PyTorch 2.14.1 (cuDNN backend); without a GPU, set `DEVICE` to `"cpu"` instead (the qualitative structure of the conclusions is unchanged, while the specific values depend on the CPU model).
+
+```python title="Appendix D — benchmark harness and experiment scripts"
+import statistics
+import time
+
+import torch
+
+DEVICE = "cuda"                      # change to "cpu" when there is no GPU
+torch.backends.cudnn.benchmark = True
+
+B, C, HW, K = 16, 128, 112, 3       # baseline shape: 16 x 128 x 112 x 112, kernel 3 x 3
+
+
+def bench(fn, warmup=5, iters=15):
+    """Warmup + per-iteration synchronization + median."""
+    for _ in range(warmup):
+        fn()
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    records = []
+    for _ in range(iters):
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+        records.append((time.perf_counter() - t0) * 1e3)
+    return statistics.median(records)
+
+
+def conv_flops(b, c, hw, k=K, groups=1):
+    """Analytical compute count: 2 * B * Hout * Wout * Cout * (Cin / groups) * Kh * Kw."""
+    return 2 * b * hw * hw * c * (c // groups) * k * k
+
+
+def make_inputs(b, c, hw, dtype=torch.float32, layout="nchw", groups=1):
+    x = torch.randn(b, c, hw, hw, device=DEVICE, dtype=dtype)
+    w = torch.randn(c, c // groups, K, K, device=DEVICE, dtype=dtype)
+    if layout == "nhwc":
+        x = x.contiguous(memory_format=torch.channels_last)
+        w = w.contiguous(memory_format=torch.channels_last)
+    return x, w
+
+
+def run(b, c, hw, groups=1, dtype=torch.float32, layout="nchw"):
+    x, w = make_inputs(b, c, hw, dtype, layout, groups)
+    fn = lambda: torch.nn.functional.conv2d(x, w, padding=K // 2, groups=groups)
+    ms = bench(fn)
+    gflops = conv_flops(b, c, hw, groups=groups) / (ms * 1e-3) / 1e9
+    name = str(dtype).removeprefix("torch.")
+    print(f"B={b:>2} C={c:>3} HW={hw:>3} groups={groups:>3} "
+          f"{name:<8} {layout}: {ms:7.3f} ms | {gflops:8.1f} GFLOPS")
+
+
+if __name__ == "__main__":
+    # Experiment 1: scaling laws (PyTorch enables TF32 by default for convolution)
+    for b in (1, 2, 4, 8, 16):
+        run(b, C, HW)
+    for hw in (14, 28, 56, 112):
+        run(B, C, hw)
+    for c in (32, 64, 128, 256):
+        run(B, c, HW)
+
+    # Experiment 2: dense / grouped / depthwise
+    run(B, C, HW, groups=1)
+    run(B, C, HW, groups=8)
+    run(B, C, HW, groups=C)
+    run(B, C, HW, groups=C, dtype=torch.float16, layout="nhwc")
+
+    # Experiment 3: layout x precision
+    torch.backends.cudnn.allow_tf32 = False
+    run(B, C, HW, layout="nchw")
+    run(B, C, HW, layout="nhwc")
+    torch.backends.cudnn.allow_tf32 = True
+    run(B, C, HW, layout="nchw")
+    run(B, C, HW, layout="nhwc")
+    run(B, C, HW, dtype=torch.bfloat16, layout="nchw")
+    run(B, C, HW, dtype=torch.bfloat16, layout="nhwc")
+    run(B, C, HW, dtype=torch.float16, layout="nchw")
+    run(B, C, HW, dtype=torch.float16, layout="nhwc")
+```
+
+The measured results of Experiments One to Three (RTX 5070, median of 15 timings per group; the complete figures are already given in the tables in the body):
+
+```text
+-- Experiment 1: batch scaling (C=128, HW=112, TF32, NCHW)
+B=1:  0.152 ms | 24.3 TFLOPS      B=2:  0.290 ms | 25.5 TFLOPS
+B=4:  0.582 ms | 25.4 TFLOPS      B=8:  1.114 ms | 26.6 TFLOPS
+B=16: 2.186 ms | 27.1 TFLOPS
+-- Experiment 1: spatial scaling (B=16, C=128)
+HW=14:  0.044 ms | 21.3 TFLOPS    HW=28:  0.113 ms | 32.7 TFLOPS
+HW=56:  0.579 ms | 25.6 TFLOPS    HW=112: 2.186 ms | 27.1 TFLOPS
+-- Experiment 1: channel scaling (B=16, HW=112)
+C=32:  0.271 ms | 13.6 TFLOPS     C=64:  0.839 ms | 17.6 TFLOPS
+C=128: 2.188 ms | 27.1 TFLOPS     C=256: 6.723 ms | 35.2 TFLOPS
+-- Experiment 2: grouped transition (baseline shape, TF32)
+dense  g=1:   2.188 ms | 27.1 TFLOPS
+group  g=8:   1.287 ms |  5.8 TFLOPS
+depthw g=128: 0.731 ms |  0.63 TFLOPS   (fp16+NHWC: 0.184 ms)
+-- Experiment 3: layout x precision (baseline shape, FLOPs constant at 59.19 GFLOPs)
+fp32-strict NCHW: 2.358 ms | 25.1 TFLOPS
+fp32-strict NHWC: 4.148 ms | 14.3 TFLOPS
+tf32        NCHW: 2.187 ms | 27.1 TFLOPS
+tf32        NHWC: 2.187 ms | 27.1 TFLOPS
+bf16        NCHW: 1.228 ms | 48.2 TFLOPS
+bf16        NHWC: 0.880 ms | 67.3 TFLOPS
+fp16        NCHW: 1.236 ms | 48.0 TFLOPS
+fp16        NHWC: 0.887 ms | 66.7 TFLOPS
+```

@@ -1,0 +1,325 @@
+---
+sidebar_position: 3
+title: "Classification: Probability Calibration and Decision Boundaries"
+description: "Cross-entropy, label smoothing, distillation, Focal Loss, and Hinge: how classification losses calibrate posteriors or shape margins."
+---
+
+# Classification: Probability Calibration and Decision Boundaries
+
+After regression, the next major setting is discrete classification. Regression predicts continuous quantities; classification compresses the output onto a finite set of discrete classes. Formally, the input remains a feature vector $X \in \mathbb{R}^d$, the supervision becomes a class label $Y \in \{1, \dots, C\}$, and the model outputs either a predicted vector on the probability simplex $\hat{\mathbf{p}} \in \Delta^C$ or an unnormalized score vector $\mathbf{z} \in \mathbb{R}^C$.
+
+The question is how much meaning those numbers carry. The answer depends on how the downstream system uses them.
+
+Clinical decision support is highly sensitive to the numbers themselves. A physician who receives a predicted disease probability must weigh the harm of chemotherapy against its potential benefit. A report of 0.80 versus 0.95 often leads to entirely different treatment decisions — conservative observation in the former case, an aggressive protocol in the latter. The two numbers cannot be summarized as “the model tends to call the case positive”; they represent two different magnitudes of risk. The decision maker needs strictly **calibrated probabilities**: among all samples for which the model reports an 80% probability of disease, the true disease rate should lie near 80%. The probability value itself is the decision input; every decimal place has physical meaning.
+
+An automatic audiovisual alarm in a security system sits at the opposite extreme. Its execution logic is a binary switch: if the anomaly score crosses a threshold, the alarm fires; otherwise it stays silent. At a default threshold of 0.5, a score of 0.51 versus 0.99 produces the same hardware action. The system cares only which side of the decision hyperplane the sample falls on. If the classification is correct and a safety margin remains, precision in the second decimal place of the probability is irrelevant.
+
+These two settings split the design goals of classification losses: one line pursues **probability calibration**, driving the model output toward the true conditional posterior; the other pursues **maximum classification margin**, requiring only a sufficiently wide geometric safety gap.
+
+## Problem definition: 0-1 loss and surrogate losses
+
+In classification theory, the ideal objective is usually to minimize the number of classification errors, i.e. the **0-1 loss**:
+
+$$
+\ell_{0-1}(f(x), y) = \mathbb{I}[f(x) \ne y]
+$$
+
+The loss is 0 when the decision is correct and 1 when it is wrong.
+
+0-1 loss is fatal for optimization: it is a piecewise-constant function. Apart from non-differentiable jumps at the decision boundary, the first derivative is identically zero on almost every continuous region of its domain. Gradient-based backpropagation cannot extract a useful update signal.
+
+To bypass the discrete step, machine learning introduces smooth continuous **surrogate losses**. Different surrogates restore very different amounts of information at the population optimum. The criterion that assigns a surrogate to a path is how much of the true posterior $P(Y \mid X)$ is recovered by the Bayes risk minimizer of its population risk functional:
+
+1. **Probability fitting (probability calibration)**: recover the **full posterior**. The Bayes minimizer coincides theoretically with the true conditional probability $P(Y=c \mid X=x)$ (or a sufficient statistic such as the log-odds $\log \frac{P(Y=1\mid x)}{P(Y=-1\mid x)}$). Cross-entropy and the Brier score are the main representatives.
+2. **Sign decision (decision frontier / margin)**: abandon the height of the continuous probability and recover only the **sign and orientation of the decision boundary**. The Bayes-optimal solution need only satisfy $\operatorname{sgn}(f(x)) = \arg\max_{c} P(Y=c \mid X=x)$; absolute score magnitude away from the boundary is not calibrated. Perceptron loss and hinge loss are the main representatives.
+
+In terms of how much is recovered, the sign-decision requirement is a corollary of probability fitting: if the full posterior is recovered, the sign of the maximum class aligns automatically. A loss that recovers only the sign discards the numerical posterior.
+
+![Three binary classification losses as functions of the margin $y f(x)$: 0-1 jumps at 0, Hinge folds to zero at $yf(x)=1$ and stays there, Logistic (cross-entropy) decays smoothly but never reaches zero](/img/dl_img/loss-functions/zero-one-logistic-hinge.png)
+
+This criterion resolves a common confusion. The logistic loss used in binary classification, $\ell(f(x), y) = \log(1 + \exp(-y f(x)))$ with $y \in \{-1, +1\}$, also depends on the margin product $y f(x)$ and looks similar to hinge. Its optimum, however, recovers the full posterior log-odds, so statistically it belongs to the probability-fitting path; it is binary cross-entropy under signed-label notation (algebraic equivalence is given at the end of Section 2). Membership cannot be judged from whether the formula contains $y f(x)$; it must be judged from the statistical meaning of the extremum.
+
+## Probability-fitting path: cross-entropy
+
+:::info[At a Glance: Cross-Entropy / NLL]
+- **Definition**: $L = -\sum_{k=1}^K y_k \log p_k$, where $p_k$ is the model probability for class $k$ after Softmax and $y_k$ is the one-hot label. Because only the true class has $y_k = 1$, the loss is $-\log p_{\text{true class}}$: the lower the probability assigned to the correct answer, the heavier the penalty.
+- **Optimum**: the true conditional posterior; in binary classification $\hat{p}^\star(x) = P(Y = 1 \mid X = x)$. If 80% of inputs of a given type are truly diseased, the model should output 0.8 rather than pushing toward 1. This “report what is true” property is probability calibration. It is equivalent to maximum-likelihood estimation under a Bernoulli (or categorical) label model.
+- **Gradient**: with respect to the pre-Softmax logits $z_k$, the gradient is $p_k - y_k$, the gap between predicted probability and the label. When the true-class probability is 0.2, its logit receives a push of size 0.8; at 0.99 the push is still 0.01. Until the probability reaches 1, the push never vanishes, so logits keep growing.
+- **Use and limits**: suitable when trustworthy probabilities are needed; downstream systems can retune the decision threshold for false-positive versus false-negative cost without retraining. The cost is that deep nets grow overconfident on the training set and report inflated probabilities at test time, often requiring label smoothing or post-hoc calibration.
+:::
+
+In classification, the world is uncertain. Even with identical features $X=x$, the label $Y$ may vary because of noise or unobserved latent factors. That uncertainty is described by a true conditional posterior $p^\star = P(Y = 1 \mid X = x)$. The model’s task is to output a scalar $\hat{p} \in (0, 1)$ that approximates $p^\star$.
+
+A loss is needed to measure the gap between $\hat{p}$ and $p^\star$. Per-sample binary cross-entropy (BCE) is
+
+$$
+L(\hat{p}, y) = -\left[ y \log \hat{p} + (1 - y) \log(1 - \hat{p}) \right]
+$$
+
+The first question is why cross-entropy: why this formula forces the model to emit the true probability. The answer lies in the extremal properties of expectation in probability theory.
+
+### Why calibration is needed: asymmetric costs
+
+A basic motive must be asked first. Many engineering systems still evaluate the model by thresholding it into a discrete decision (alarm above the threshold, silence below). If the end result is binarized, why spend effort on unbiased continuous calibration rather than optimizing the classification boundary directly?
+
+The answer is **asymmetric business costs**. Binary decisions incur two kinds of error:
+
+1. **False positive (false alarm)**: true label negative ($y=0$) but predicted positive, cost $C_{\mathrm{FP}}$;
+2. **False negative (miss)**: true label positive ($y=1$) but predicted negative, cost $C_{\mathrm{FN}}$.
+
+Given input $x$, if the model outputs a strictly calibrated posterior $p(x) = P(Y = 1 \mid X = x)$, the expected risk of deciding positive is $(1 - p(x)) C_{\mathrm{FP}}$ and of deciding negative is $p(x) C_{\mathrm{FN}}$. By Bayes decision theory, deciding positive is optimal if and only if
+
+$$
+(1 - p(x)) C_{\mathrm{FP}} < p(x) C_{\mathrm{FN}} \iff p(x) > \frac{C_{\mathrm{FP}}}{C_{\mathrm{FP}} + C_{\mathrm{FN}}}
+$$
+
+This inequality shows the power of calibration:
+
+- When misses are extremely costly (for example missed early cancer, $C_{\mathrm{FN}} = 9 C_{\mathrm{FP}}$), the Bayes-optimal threshold shifts left to $\tau^\star = \frac{1}{1 + 9} = 0.10$. Any disease probability above 10% should trigger an alert.
+- When false alarms are extremely costly (for example shutting down a major production line, $C_{\mathrm{FP}} = 9 C_{\mathrm{FN}}$), the optimal threshold contracts right to $\tau^\star = 0.90$.
+
+**If the model outputs strictly calibrated true probabilities, any change in the downstream cost matrix requires no retraining: at inference time it is enough to set $\tau^\star = \frac{C_{\mathrm{FP}}}{C_{\mathrm{FP}} + C_{\mathrm{FN}}}$ to achieve Bayes risk minimization instantly.**
+
+This is dual to quantile loss in the [regression](./regression) article: quantile loss hard-codes the asymmetric cost $\tau$ into the slope of the loss so a single output is pinned to a quantile; classification probability modeling first fits the full posterior height and leaves the cost trade-off to downstream decisions.
+
+Given that asymmetric decisions rest on “true probabilities,” the next question is which loss mathematically forces the model to emit the objective posterior rather than an arbitrary confidence.
+
+### Theoretical guarantee: proper scoring rules and the extremum
+
+Statistical prediction theory introduces **proper scoring rules** to specify which scoring functions honestly encourage unbiased probabilities.
+
+Let the model submit a predictive distribution $Q$ and let the true data distribution be $P$. A scoring rule $S(Q, y)$ is **proper** if and only if, under $P$, expected loss is globally minimized when the predictive distribution is set to the truth ($Q = P$):
+
+$$
+\mathbb{E}_{y \sim P} [S(P, y)] \le \mathbb{E}_{y \sim P} [S(Q, y)], \quad \forall Q
+$$
+
+If the unique $Q$ attaining equality is $Q = P$, the rule is **strictly proper**. This is an honesty incentive: any over- or under-statement of probability increases expected loss.
+
+Cross-entropy (log loss) and the Brier score (squared Euclidean distance between predicted probabilities and one-hot labels, $\sum_k (p_k - y_k)^2$) are strictly proper. The property is verified by taking the expectation of BCE.
+
+Given $X = x$, let the true posterior be $p^\star = P(Y = 1 \mid X = x)$. Then $Y$ is Bernoulli with parameter $p^\star$.
+
+:::note[Bernoulli distribution]
+Distribution of a single trial $Y \in \{0, 1\}$: $P(Y=1) = p$, $P(Y=0) = 1-p$; mean $p$, variance $p(1-p)$.
+The negative log-likelihood $-\left[y \log p + (1-y)\log(1-p)\right]$ is exactly binary cross-entropy — the probabilistic origin of cross-entropy.
+:::
+
+The conditional expectation of per-sample BCE under the true distribution is
+
+$$
+\mathbb{E}_{Y \sim \operatorname{Bernoulli}(p^\star)} \left[ L(\hat{p}, Y) \mid X=x \right] = -p^\star \log \hat{p} - (1 - p^\star) \log(1 - \hat{p}) = H(p^\star, \hat{p})
+$$
+
+By the classical identity, cross-entropy splits into true entropy plus KL divergence:
+
+$$
+H(p^\star, \hat{p}) = H(p^\star) + D_{\mathrm{KL}}(p^\star \parallel \hat{p})
+$$
+
+True entropy $H(p^\star)$ is fixed by the data-generating process and independent of $\hat{p}$. Minimizing conditional expected loss is therefore equivalent to minimizing KL divergence between the prediction and the true posterior:
+
+$$
+\arg\min_{\hat{p}} \mathbb{E} \left[ L(\hat{p}, Y) \mid X=x \right] = \arg\min_{\hat{p}} D_{\mathrm{KL}}(p^\star \parallel \hat{p})
+$$
+
+By Gibbs’ inequality, KL divergence is nonnegative and $D_{\mathrm{KL}}(p^\star \parallel \hat{p}) = 0$ if and only if $\hat{p} = p^\star$. This closes the proof that cross-entropy is strictly proper: expected loss is globally minimized only when the model outputs the unbiased true conditional posterior.
+
+Two engineering extensions follow: multiclass expansion, and the gradient dynamics of backpropagation.
+
+### Multiclass extension and Softmax gradient structure
+
+Binary classification has two mutually exclusive states; realistic tasks often have $K$ classes. The model must output $K$ probabilities that sum to 1.
+
+The model first emits an unnormalized logit vector $\mathbf{z} = [z_1, z_2, \dots, z_K]^\top$, then maps it to a valid probability simplex via Softmax:
+
+$$
+p_k = \frac{\exp(z_k)}{\sum_{j=1}^K \exp(z_j)}
+$$
+
+:::note[Categorical distribution]
+Distribution of a single draw over $K$ mutually exclusive classes: $P(Y = k) = p_k$, $\sum_{k=1}^K p_k = 1$. Bernoulli is the $K = 2$ special case.
+In deep learning a draw is usually a $K$-dimensional one-hot indicator; Softmax maps unconstrained logits into that parameter space (the probability simplex).
+The negative log-likelihood $-\log p_y$ is multiclass cross-entropy.
+:::
+
+With a one-hot label vector $\mathbf{y} = [y_1, y_2, \dots, y_K]^\top$, multiclass cross-entropy is
+
+$$
+L_{\mathrm{CE}} = -\sum_{k=1}^K y_k \log p_k
+$$
+
+The first partial derivatives of cross-entropy with respect to the unnormalized components $z_k$, using the log-partition structure of Softmax, collapse to
+
+$$
+\frac{\partial L_{\mathrm{CE}}}{\partial z_k} = p_k - y_k
+$$
+
+The expression $p_k - y_k$ is the physical intuition of backpropagation: the pull on each output component equals the algebraic residual between current predicted probability and the true indicator.
+
+For the true class ($y_k = 1$), the residual is negative $p_k - 1$, so the gradient grows $z_k$; for negative classes ($y_k = 0$), the residual is positive $p_k$, so the gradient suppresses $z_k$. The less confident or more wrong the model, the larger the absolute residual and the stronger the update.
+
+This compact gradient hides two engineering hazards under the fitting power of deep nets:
+
+1. **Non-vanishing push induces overconfidence**: when the true-class probability $p_k$ reaches 0.99, the residual $p_k - 1$ is still $-0.01$. Until the probability is exactly 1 ($z_k \to +\infty$), the push does not stop and logits keep growing. Deep nets become extreme on the training set and report severely inflated probabilities at test time (over-saturation), erasing inter-class correlation.
+2. **Residuals depend only on per-sample error, treating samples as equal**: a tiny residual implies a tiny gradient. That is reasonable under class balance, but with a sea of easy background, the sum of tiny gradients can dominate.
+
+To address the first hazard (overconfidence), the most direct idea is to stop forcing the model to fit black-and-white one-hot labels and instead soften the supervision target.
+
+## Softening the supervision target: label smoothing and knowledge distillation
+
+Standard cross-entropy sets the target to a deterministic one-hot encoding. As the gradient dynamics of Section 2 show, driving $p_k$ toward 1 requires pushing the corresponding logit $z_k$ to $+\infty$. Under deep nets this readily induces severe **overconfidence** and erases the semantic topology among classes. Researchers therefore soften the target distribution.
+
+### Label smoothing
+
+:::info[At a Glance: Label Smoothing]
+- **Definition**: the loss is still cross-entropy; the one-hot label is replaced by $\mathbf{y}^{\mathrm{LS}} = (1 - \epsilon)\mathbf{y} + \frac{\epsilon}{K}\mathbf{1}$. For $K = 10$ and $\epsilon = 0.1$, the target changes from $(1, 0, \dots, 0)$ to 0.91 on the true class and 0.01 on each other class.
+- **Optimum**: the model output converges to this smoothed target, not the true posterior. In the example the optimal true-class probability is 0.91, so the true-class logit need only exceed the others by $\log 91 \approx 4.5$, not by infinity.
+- **Gradient**: with respect to logits, $p_k - y_k^{\mathrm{LS}}$. Once the true-class probability exceeds 0.91, the gradient pulls it back, capping the unbounded growth of logits under cross-entropy. The effect is entropy regularization of the output distribution: it penalizes overconfidence, not parameter size.
+- **Use and limits**: common in large-scale image classification and machine translation to reduce overconfidence and improve generalization. The cost is that output probabilities are deliberately flattened and are no longer calibrated posteriors; all negative classes receive the same mass, with no distinction between “similar” and “dissimilar” classes — unlike knowledge distillation.
+:::
+
+With hyperparameter $\epsilon \in (0, 1)$, label smoothing replaces the deterministic one-hot $\mathbf{y}$ by a mixture with a prior:
+
+$$
+\mathbf{y}^{\mathrm{LS}} = (1 - \epsilon)\mathbf{y} + \frac{\epsilon}{K}\mathbf{1}
+$$
+
+The operation changes the **shape of the supervision target**; the algebraic formula of cross-entropy is unmodified.
+
+The direct consequence is for calibration semantics: a model trained with label smoothing no longer unbiasedly approximates $P(Y \mid X)$; it converges to an artificially entropy-increased proxy. As regularization, label smoothing is a confidence penalty on the target/output distribution (entropy regularization of the output), not weight decay on parameter norms.
+
+### Knowledge distillation
+
+:::info[At a Glance: Knowledge Distillation Loss]
+- **Definition**: $L_{\mathrm{KD}} = T^2 \cdot D_{\mathrm{KL}}\big(p_{\mathrm{teacher}}^T \parallel p_{\mathrm{student}}^T\big)$. The student fits the teacher’s output distribution rather than hard labels. Both use temperature Softmax $p_k^T = \frac{\exp(z_k / T)}{\sum_j \exp(z_j / T)}$; $T > 1$ flattens the distribution.
+- **Optimum**: the student’s distribution at temperature $T$ matches the teacher (KL zero). The student learns not only “this image is a cat” but the teacher’s relative probabilities over wrong classes.
+- **Design rationale**: a teacher may assign cat 0.99, dog $10^{-3}$, truck $10^{-7}$. At $T = 1$ the last two are nearly zero and their difference is unlearnable. At $T = 4$ the distribution becomes roughly cat 0.84, dog 0.15, truck 0.015, so “a cat is more like a dog than a truck” (dark knowledge) becomes a learnable signal. Raising temperature shrinks gradients by about $1/T^2$, so the loss is multiplied by $T^2$ to restore scale when added to the hard-label loss.
+- **Use and limits**: compressing large models into small ones, or transferring capability between models. Gains depend on teacher quality: distorted teacher probabilities or a large capacity gap between teacher and student reduce the benefit.
+:::
+
+Label smoothing is a uniform compromise under prior ignorance: it splits error-class probability equally, assuming all negatives are equally far from the true class. Real data have rich semantic topology — mistaking a cat for a dog is more reasonable than mistaking it for a truck.
+
+Knowledge distillation replaces the supervision with the soft distribution of a well-pretrained high-capacity teacher.
+
+The student still uses cross-entropy or KL divergence, but the target is the teacher’s high-temperature Softmax:
+
+$$
+p_k^T = \frac{\exp(z_k / T)}{\sum_{j=1}^K \exp(z_j / T)}
+$$
+
+The scalar $T > 0$ is the **temperature**. $T = 1$ recovers standard Softmax; $T > 1$ compresses exponential gaps and raises output entropy.
+
+The motive for high-temperature Softmax is **dark knowledge**. For a cat image the teacher may put 0.99 on the correct class, $10^{-3}$ on “dog,” and $10^{-7}$ on “truck.” Under hard labels both negatives are flattened to 0; under label smoothing they receive identical mass. Only after temperature $T$ amplifies relative log-ratios among non-target classes to a visible scale can the student learn inter-class manifold topology.
+
+Mechanism contrast:
+
+- **Label smoothing** modifies the uniformity of the target itself but assumes negatives are indistinguishable;
+- **Knowledge distillation** changes the source of the target and retains highly non-uniform inter-class geometry.
+
+Temperature $T$ is a knob for the peakedness of the probability distribution. The same knob reappears in InfoNCE contrastive learning later in the series, where it allocates gradient attention among hard negatives in the contrastive pool.
+
+## Adaptive weighting by sample difficulty: Focal Loss
+
+:::info[At a Glance: Focal Loss]
+- **Definition**: $L_{\mathrm{FL}} = -(1 - p_t)^\gamma \log p_t$, where $p_t$ is the predicted probability of the true class and $\gamma \ge 0$ is the focusing parameter. $\gamma = 0$ recovers standard binary cross-entropy.
+- **Optimum**: parameter updates are steered toward low-confidence hard examples; the output no longer corresponds to the objective conditional posterior. Discriminative power in imbalanced settings is bought by sacrificing calibration.
+- **Gradient**: besides the standard residual $p - y$, an adaptive decay factor tied to difficulty is introduced. Easy-example gradients are strongly suppressed; hard examples are barely suppressed and may even receive extra gain.
+- **Use and limits**: extreme positive–negative imbalance where a sea of easy negatives dominates the gradient (e.g. dense object-detection proposals). The cost is that the proper scoring rule is broken, probability outputs are badly distorted, and noisy labels are easy to overfit.
+:::
+
+Label smoothing and distillation reshape the target and limit extreme logits. They still follow the Section 2 premise that **all samples have equal voice in backpropagation**; per-sample residual size depends only on $p - y$.
+
+On balanced data that is reasonable. When the data contain a vast number of easily classified background samples, the mechanism fails. Even if each easy residual is tiny, the sum of thousands of them drowns the few hard examples, and optimization is dominated by uninformative background.
+
+Lin et al. (2017) introduced **Focal Loss** by placing an adaptive modulating factor $(1 - p_t)^\gamma$ outside cross-entropy:
+
+$$
+L_{\mathrm{FL}}(p_t) = -(1 - p_t)^\gamma \log(p_t)
+$$
+
+Here $p_t$ unifies confidence for both classes: $p_t = p$ if $y = 1$ and $p_t = 1 - p$ if $y = 0$. The focusing parameter $\gamma \ge 0$ sets how strongly easy examples are suppressed. With the common choice $\gamma = 2$, a sample already classified correctly at high confidence ($p_t = 0.99$) has modulating factor $(1 - 0.99)^2 = 10^{-4}$, dropping per-sample loss and gradient by four orders of magnitude.
+
+Differentiating with respect to the logit $z$ (binary case $p = \sigma(z)$; full algebra in [Appendix 4.A of the reweighting article](./reweighting)) yields
+
+$$
+\frac{\partial L_{\mathrm{FL}}}{\partial z} = (p - y)\left[(1 - p_t)^\gamma - \gamma (1 - p_t)^{\gamma - 1} p_t \log p_t\right]
+$$
+
+The first term in brackets is the direct decay $(1 - p_t)^\gamma$; the second is nonnegative because $\log p_t \le 0$. Modulation not only weakens easy examples ($p_t \to 1$) by orders of magnitude; when the sample is extremely hard ($p_t \to 0$) the second term can even amplify the hard-example gradient.
+
+**Focal Loss deliberately abandons the proper scoring rule.** After the adaptive factor, the theoretical minimizer of expected loss no longer sits at $P(Y=1 \mid X)$; reported confidences are systematically distorted.
+
+In this article’s argument, Focal Loss is evidence of the probability-calibration path undoing itself. Institutional causes in dense proposals, the orthogonal prior weight $\alpha$, and failure under noisy labels are taken up in [Reweighting: Priors, Difficulty, and Cost Imbalance](./reweighting).
+
+A deeper split then appears. If a task only needs a reliable decision boundary and classification margin, and the downstream system neither needs calibrated probabilities nor can afford the overconfidence and imbalance induced by the logarithm, why carry the probability simplex? If probability is dropped and the only concern is “classify correctly and open a geometric gap,” where does the loss go? That is the other main line of Section 1 — **sign decisions and classification margins**.
+
+## Sign decisions and classification margins: hinge loss
+
+:::info[At a Glance: Hinge (Margin) Loss]
+- **Definition**: $L_{\mathrm{Hinge}} = \max\big(0,\, 1 - y f(x)\big)$, with label $y \in \{-1, +1\}$ and real-valued score $f(x)$. The product $y f(x)$ is the margin: positive means correctly classified; larger values mean more confident.
+- **Optimum**: the sign of the score matches the Bayes-optimal decision — $f(x) > 0$ for cases that should be positive, $f(x) < 0$ for negatives — and each sample’s margin is at least 1 if possible. Correct classification with slack is required; $f(x)$ need not correspond to any probability.
+- **Gradient**: when the margin is less than 1, the gradient is constantly $-y$, independent of how far the error is; once the margin reaches 1, both loss and gradient are exactly zero. A sample with margin 3 is already safe and is not touched again. This is the opposite of cross-entropy, which still pushes a 0.99 sample. The decision boundary is determined only by samples with margin less than 1 (support vectors).
+- **Use and limits**: tasks that only need correct/incorrect decisions with some robustness of the boundary to perturbation, such as SVMs and margin losses in face recognition. No probabilities are produced: changing false-positive versus false-negative costs cannot be handled by retuning a threshold for Bayes-optimal decisions; probabilities require extra calibration such as Platt scaling.
+:::
+
+Unlike cross-entropy’s global probability fit, hinge loss, born of statistical learning theory and SVMs, focuses entirely on a safe gap at the classification boundary.
+
+In the binary setting ($y \in \{-1, +1\}$), standard hinge loss is
+
+$$
+L_{\mathrm{Hinge}} = \max\big(0,\, 1 - y f(x)\big)
+$$
+
+where $f(x)$ is an unnormalized real discriminant score and $y f(x)$ is the signed functional margin relative to the decision surface.
+
+### Gradient: truncation once the margin is satisfied
+
+The most distinctive feature of hinge is a large “zero-loss plain” where the derivative is strictly zero:
+
+$$
+\frac{\partial L_{\mathrm{Hinge}}}{\partial f(x)} = \begin{cases}
+-y, & y f(x) < 1 \\
+0, & y f(x) > 1
+\end{cases}
+$$
+
+When $y f(x) \ge 1$, the sample is not only correctly classified but has crossed the prescribed safety margin (margin 1). In that region the loss is identically zero and backpropagation returns a zero gradient.
+
+This is the dynamical divide between hinge and cross-entropy:
+
+Under cross-entropy, even 99.99% accuracy on a sample leaves a tiny nonzero residual $p - y$. The optimizer keeps pushing weights so logits diverge toward $+\infty$ in pursuit of saturated probability.
+
+Under hinge, once a sample crosses the safety margin, the optimizer stops updating it. Statistically this yields support-vector sparsity: the decision boundary is determined solely by critical samples on the margin edge ($y f(x) \le 1$); the mass of samples already inside the safe region have no say in parameter evolution.
+
+### Geometric motive for maximum margin and lack of scale
+
+SVM’s original motive for maximizing geometric margin is a separating hyperplane most robust to input perturbation. In a linearly separable space infinitely many hyperplanes separate the two classes; the one with maximum perpendicular geometric distance between support vectors yields the lowest generalization-risk bound under unknown test noise.
+
+Hinge never attempts to output a posterior. The discriminant $f(x)$ is neither normalized nor calibrated to occurrence frequencies. In businesses that need probability assessment, a hinge-trained model requires an extra post-hoc calibrator (e.g. Platt scaling via logistic regression). Where probabilities are native requirements, a probability-family loss is usually the more natural system choice.
+
+## Two evolutionary lines: parallel, not substitutes
+
+Across statistics and machine learning, classification losses did not follow a one-way replacement of old algorithms by new ones. They developed as two parallel, clearly divided academic lines:
+
+```mermaid
+flowchart TB
+    subgraph P["Probability calibration (Calibrated Probability)"]
+        direction LR
+        p1["19th c.: logistic function (Verhulst)"] --> p2["1948: Shannon information theory and entropy"] --> p3["1951: cross-entropy and KL (Kullback and Leibler)"] --> p4["1980s: neural Softmax backpropagation"] --> p5["2010s: deep-net confidence calibration (Guo et al., 2017)"]
+    end
+    subgraph D["Decision frontier"]
+        direction LR
+        d1["1958: perceptron"] --> d2["1960s: Vapnik statistical learning theory and margin"] --> d3["1995: SVM (Cortes and Vapnik)"] --> d4["2010s: hyperspherical angular margins (CosFace / ArcFace)"]
+    end
+    P ~~~ D
+```
+
+The **probability-calibration line** is rooted in likelihood and information theory. It emphasizes accurate quantification of global uncertainty and remains central in multi-label prediction, cost-sensitive risk triage, and large-language-model generation, where dense probabilistic feedback is required.
+
+The **decision-frontier line** is rooted in structural risk minimization and high-dimensional geometry. It emphasizes noise robustness at the boundary and geometric separable margin, and is indispensable in open-set face recognition, metric learning, and lightweight sparse support-vector discriminants.
+
+However finely probability or margin is tuned, both lines share two unspoken **common limits**:
+
+1. **Isotropic class-space assumption**: vanilla cross-entropy and hinge assume equal prior importance of classes in feature space and ignore the survival of rare classes under extreme skew and long tails. Focal Loss in Section 4 modulates sample weights by difficulty, but a full treatment of prior imbalance and cost sensitivity — class-frequency rebalancing, effective sample size, and positive–negative sampling regimes — is left to [reweighting](./reweighting).
+2. **Pointwise independence of prediction actions**: both losses look only at class indicators at isolated discrete points, treating decisions at spatial locations as independent. The next article, [geometric surrogates](./geometric-surrogates), confronts the reality of visual segmentation and localization: the metrics of interest are connected-component shape, distance fields, and overall overlap. Severe misalignment between isolated pointwise losses and set-geometric metrics forces a move beyond pointwise statistics toward continuous geometric surrogates.

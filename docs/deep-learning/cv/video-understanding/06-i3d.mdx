@@ -1,0 +1,172 @@
+---
+sidebar_position: 7
+title: "I3D: The Starting Point of Inflation"
+description: "Inflated 3D ConvNet: deriving the 2D-to-3D weight inflation rule from the static video fixed point, and analyzing receptive field pacing and Kinetics pretraining."
+---
+
+# 3D CNN Video Understanding Series (1) — I3D: The Starting Point of Inflation
+
+> Series: 3D CNN Video Understanding Series (1) — I3D
+> Original Paper: Joao Carreira, Andrew Zisserman. *Quo Vadis, Action Recognition? A New Model and the Kinetics Dataset*. CVPR 2017.
+> Links: [arXiv:1705.07750](https://arxiv.org/abs/1705.07750) | Code: [deepmind/kinetics-i3d](https://github.com/deepmind/kinetics-i3d)
+> Next: [Spatio-Temporal Factorization: P3D, R(2+1)D, and S3D](./factorized-3d-cnns)
+
+The 2D CNN video understanding series traced a progression of efficient engineering compromises: [TSN](./tsn) curbs compute via sparse segment sampling but discards temporal order in average pooling; [TRN](./trn) attempts to recover order at the network head without accessing fine-grained inter-frame motion; and [TSM](./tsm) fixes temporal kernels as zero-parameter channel shifts, delegating temporal modeling to 2D convolutions. These designs worked around 3D convolutions because deep 3D CNNs originally faced two barriers:
+1. High parameter counts and FLOPs cause severe overfitting when training deep 3D networks from scratch on small datasets such as UCF-101.
+2. Mature 2D backbones benefit from large-scale ImageNet pretraining, whereas 3D convolutions could not directly inherit 2D weights due to mismatched dimensions.
+
+At CVPR 2017, Carreira and Zisserman introduced **I3D (Inflated 3D ConvNet)** alongside the **Kinetics-400** dataset (400 classes, roughly 240,000 video clips). Together, they established a large-scale video pretraining benchmark and derived a clean parameter inflation rule that lifts 2D kernels into 3D while losslessly preserving ImageNet-pretrained representations at initialization. This article derives the static video fixed point from first principles and examines I3D's receptive field pacing.
+
+## Problem Definition
+
+A standard 2D image feature is a 3D tensor $X_0 \in \mathbb{R}^{C_{in} \times H \times W}$, while a video clip is a 4D tensor (5D with batch dimension) $X \in \mathbb{R}^{C_{in} \times T_{in} \times H \times W}$, where $T_{in}$ is the number of consecutive frames.
+
+For a 2D spatial kernel $w \in \mathbb{R}^{C_{out} \times C_{in} \times k_H \times k_W}$, ignoring bias, the response on image $X_0$ at position $(i, j)$ is:
+
+$$
+Y_{0}(c_{out}, i, j) = \sum_{c=1}^{C_{in}} \sum_{u=1}^{k_H} \sum_{v=1}^{k_W} w(c_{out}, c, u, v) \cdot X_0(c, i+u-1, j+v-1) \tag{1}
+$$
+
+To model continuous motion jointly across time, extend the kernel to 3D: $w^{\prime} \in \mathbb{R}^{C_{out} \times C_{in} \times T \times k_H \times k_W}$, where $T$ is the kernel's temporal span. The 3D response at time $t$ and spatial position $(i, j)$ is:
+
+$$
+Y(c_{out}, t, i, j) = \sum_{c=1}^{C_{in}} \sum_{\tau=1}^{T} \sum_{u=1}^{k_H} \sum_{v=1}^{k_W} w^{\prime}(c_{out}, c, \tau, u, v) \cdot X(c, t+\tau-1, i+u-1, j+v-1) \tag{2}
+$$
+
+The central problem is how to construct $w^{\prime}$ from ImageNet-pretrained 2D weights $w$ without corrupting the learned spatial representations at cold start. Figure 2 from the original paper below compares five video architectures; I3D is the only design that inflates an entire 2D backbone into a deep 3D network.
+
+![Comparison of five video architectures](https://arxiv.org/html/1705.07750v3/figs/architecture-finalversion.png)
+
+## Static Video Fixed Point Derivation
+
+To transfer 2D pretrained weights seamlessly into a 3D network, I3D enforces the **Static Video Fixed Point** constraint.
+
+A *static video* is formed by repeating a single 2D image $X_0$ along the time axis $T_{in}$ times, so $X_t = X_0$ for all $t$. The fixed point requires that **for any static video input, the activations of the inflated 3D network at every temporal slice must exactly equal the activations of the original 2D network on $X_0$**.
+
+Substituting $X_{t+\tau-1} = X_0$ into Eq. (2) gives:
+
+$$
+\begin{aligned}
+Y(c_{out}, t, i, j) &= \sum_{\tau=1}^{T} \sum_{c=1}^{C_{in}} \sum_{u=1}^{k_H} \sum_{v=1}^{k_W} w^{\prime}(c_{out}, c, \tau, u, v) \cdot X_0(c, i+u-1, j+v-1) \\
+&= \sum_{c=1}^{C_{in}} \sum_{u=1}^{k_H} \sum_{v=1}^{k_W} \left( \sum_{\tau=1}^{T} w^{\prime}(c_{out}, c, \tau, u, v) \right) X_0(c, i+u-1, j+v-1)
+\end{aligned} \tag{3}
+$$
+
+Comparing Eq. (1) and Eq. (3), $Y(c_{out}, t, i, j) \equiv Y_{0}(c_{out}, i, j)$ holds for every input $X_0$ if and only if the temporal integral of the 3D kernel equals the 2D kernel:
+
+$$
+\sum_{\tau=1}^{T} w^{\prime}(c_{out}, c, \tau, u, v) = w(c_{out}, c, u, v) \tag{4}
+$$
+
+To avoid introducing temporal slice bias at initialization, the simplest symmetric solution divides the 2D weights uniformly across all $T$ slices:
+
+$$
+w^{\prime}_{\tau} = \frac{w}{T}, \quad \forall \tau \in \{1, 2, \dots, T\} \tag{5}
+$$
+
+Note that $T$ in Eq. (5) is the **temporal kernel size** of that specific layer (e.g., $T=7$ when inflating $7 \times 7$ to $7 \times 7 \times 7$, and $T=3$ when inflating $3 \times 3$ to $3 \times 3 \times 3$), not the total input clip length $T_{in}$.
+
+For the remaining layers:
+- **Batch Normalization (BN)**: because activations are identical across time for a static video, mean and variance statistics match the single-frame case, so 2D scale and shift parameters can be reused directly.
+- **Pointwise activations (e.g., ReLU)**: element-wise operations preserve temporal constancy automatically.
+- **Max and Average Pooling**: over a constant temporal sequence, both the maximum and mean equal the single-frame value.
+
+By mathematical induction, linearly inflating every convolutional layer according to Eq. (5) guarantees exact equivalence between the 3D network on a static video and the 2D backbone on a single image.
+
+Dividing by $T$ is essential for magnitude preservation. Copying $w$ without dividing by $T$ amplifies every convolutional response by $T\times$, pushing activations out of the pretrained stable regime and causing gradient instability. Although center-slice initialization ($w'_{T/2} = w$, all other slices zero) also satisfies Eq. (4), it leaves non-center slices unable to receive symmetric gradients early in training; uniform replication engages all temporal slices from step zero and breaks temporal symmetry more smoothly.
+
+## Receptive Field Pacing
+
+Mechanically inflating every pooling kernel and stride to 3D causes temporal resolution to shrink as rapidly as spatial resolution. Using Inception-v1 as the backbone, the authors observe that **symmetric spatio-temporal downsampling is suboptimal**.
+
+Consider a video at 25 fps with typical foreground velocity $v$ pixels per frame. In shallow layers (Conv1 or Pool1), the spatial receptive field radius $R_s$ is very small—only a dozen or so pixels. Applying stride-2 temporal pooling early rapidly expands the accumulated temporal window $T_w$.
+
+Once object displacement across the temporal window exceeds the spatial receptive field radius:
+
+$$
+v \cdot T_w \geq R_s \tag{6}
+$$
+
+temporal max or average pooling mixes edges or textures from different spatial locations and objects into a single feature point, corrupting shallow edge detectors and gradient flow.
+
+To avoid shallow spatio-temporal aliasing, forward propagation should maintain the heuristic condition:
+
+$$
+v \cdot T_w < R_s \tag{7}
+$$
+
+Note that Eq. (7) is a **design heuristic**, not a formal theorem.
+
+Guided by this intuition, I3D uses asymmetric receptive field pacing for 25 fps inputs:
+1. **Preserve temporal resolution in shallow layers**: the first two max pooling layers use $1 \times 3 \times 3$ kernels with temporal stride 1 and spatial stride 2.
+2. **Joint downsampling in deep layers**: once $R_s$ grows to over a hundred pixels, subsequent pooling layers apply symmetric $2 \times 2 \times 2$ kernels and strides.
+3. **Top-level convergence**: the final average pooling layer uses a $2 \times 7 \times 7$ kernel to collapse the remaining temporal and spatial dimensions into a classification vector.
+
+Figure 3 from the original paper below shows the inflated Inception-v1 architecture, with per-layer receptive field sizes (time, height, width) on the left and Inception submodule details on the right.
+
+![Inflated Inception-v1 architecture and receptive fields](https://arxiv.org/html/1705.07750v3/figs/inflated_net.png)
+
+:::note[Evidence Audit]
+The original I3D paper does not include a controlled ablation table comparing different temporal pooling schedules. It states qualitatively that skipping temporal pooling in the first two layers is beneficial. Treating the $1 \times 3 \times 3$ shallow pooling choice as an engineering heuristic—rather than an empirically isolated law—is therefore more accurate.
+:::
+
+## Experiments and Analysis
+
+Table 2 of the original paper compares five video architectures built on the same Inception-v1 backbone, isolating temporal modeling design:
+
+$$
+\begin{array}{l|c|c|c}
+\hline
+\text{Architecture} & \text{Temporal Mechanism} & \text{UCF-101 (\%)} & \text{Kinetics-400 (\%)} \\
+\hline
+\text{2D ConvNet Two-Stream} & \text{Single frame + offline flow late fusion} & 88.8 & 61.0 \\
+\text{3D ConvNet Fusion} & \text{Shallow 3D conv temporal fusion} & 82.6 & 56.7 \\
+\text{ConvNet + LSTM} & \text{2D spatial features + LSTM} & 81.0 & 63.3 \\
+\text{3D-ConvNet (C3D-like)} & \text{Small-kernel 3D conv from scratch} & 84.3 & 56.1 \\
+\text{Two-Stream I3D} & \text{Inflated 3D conv (RGB + flow)} & \mathbf{93.4} & \mathbf{74.2} \\
+\hline
+\end{array}
+$$
+
+Controlling for backbone depth and scale, Two-Stream I3D outperforms traditional 2D Two-Stream, ConvNet+LSTM, and C3D-style networks trained from scratch. On the larger Kinetics-400 dataset, Two-Stream I3D beats the 2D Two-Stream baseline by 13.2 percentage points. Once initialization and data scale are addressed, deep 3D convolutions capture joint spatio-temporal structure far more effectively than late fusion of discrete frames.
+
+Table 4 demonstrates the transfer learning effect of Kinetics pretraining on UCF-101 and HMDB-51:
+
+$$
+\begin{array}{l|c|c}
+\hline
+\text{Pretraining and Fine-Tuning Strategy} & \text{UCF-101 (Split 1, \%)} & \text{HMDB-51 (Split 1, \%)} \\
+\hline
+\text{ImageNet pretrained only (full fine-tune)} & 93.4 & 66.4 \\
+\text{Kinetics pretrained (linear head only)} & 97.4 & 76.5 \\
+\text{Kinetics pretrained (full end-to-end fine-tune)} & \mathbf{98.0} & \mathbf{81.2} \\
+\hline
+\end{array}
+$$
+
+Two conclusions stand out:
+1. Kinetics pretraining delivers a major jump: UCF-101 reaches 98.0% and HMDB-51 surges from 66.4% to 81.2%.
+2. Freezing the entire 3D backbone and training only the linear classifier approaches full end-to-end fine-tuning accuracy, showing that deep 3D CNNs trained on large-scale video learn generalizable spatio-temporal representations analogous to ImageNet features in 2D vision.
+
+Across all splits (Table 5), Two-Stream I3D achieves 98.0% on UCF-101 and 80.7% on HMDB-51, substantially surpassing prior dense-trajectory and spatio-temporal residual baselines (94.6% and 70.3%).
+
+Visualizing learned first-layer inflated filters (Figure 4 below) reveals clear temporal gradients in the RGB branch (middle row), where filters spontaneously learn temporal edge and velocity basis functions. By contrast, optical flow filters (top row) largely retain their ImageNet-initialized static shapes (bottom row), because optical flow already encodes an explicit local motion field.
+
+![Temporal structure of first-layer filters](https://arxiv.org/html/1705.07750v3/figs/filters_final.png)
+
+## Summary
+
+I3D established 3D CNNs as a standard paradigm for video understanding through two contributions:
+
+1. **Static video fixed point**: uniform inflation ($w' = w/T$) transfers 2D ImageNet priors losslessly into 3D backbones at initialization.
+2. **Spatio-temporal pretraining benchmark**: Kinetics-400 supplied the supervision scale needed to unlock deep 3D representations.
+
+However, I3D carries high cost: parameters and FLOPs grow linearly with temporal kernel span, processing 64 dense frames strains memory and compute, and the model still relies on slow offline TV-L1 optical flow—a bottleneck for real-time and streaming deployment.
+
+In the broader 3D CNN lineage, **I3D established the accuracy ceiling of dense 3D representation; subsequent works strip out redundancy, decouple space and time, and enable edge deployment**:
+
+- [I3D](./i3d) sets the inflation and pretraining baseline.
+- [Spatio-Temporal Factorization (P3D / R(2+1)D / S3D / CSN)](./factorized-3d-cnns) decomposes expensive $k \times k \times k$ kernels into $1 \times k \times k$ spatial and $k \times 1 \times 1$ temporal convolutions, cutting FLOPs while adding nonlinearity.
+- [SlowFast](./slowfast) decouples slow high-channel semantics from fast low-channel motion, removing manual optical flow entirely.
+- [X3D](./x3d) expands a compact 3D network along multiple axes (frame rate, resolution, width, depth) using coordinate-descent-style selection.
+- [MoViNet](./movinet) introduces causal temporal convolutions and stream buffers to solve peak memory usage and enable real-time streaming inference on mobile devices.

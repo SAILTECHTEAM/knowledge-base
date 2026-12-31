@@ -1,0 +1,163 @@
+---
+sidebar_position: 5
+title: "Classification Heads"
+description: "From spatial feature maps to class scores: flattening, fully connected layers, SPP and GAP aggregation, CAM interpretation, and the path from logits to training and inference."
+---
+
+# Classification Heads
+
+:::info[Scope]
+This article is organized around one core question: after the backbone network outputs a spatial feature map of shape $C \times H \times W$, how does a convolutional neural network (CNN) classification head turn it into scores for $K$ classes?
+
+The article decomposes this process into two steps, spatial aggregation and class mapping. Flatten-plus-fully-connected serves as the baseline, after which SPP and GAP are compared along the thread of how much spatial layout is preserved. The modern classification head is then decomposed with the actual ConvNeXt pipeline, and the class activation mapping (CAM) principle for the minimal `GAP + Linear` structure is explained together with its applicability boundaries. Finally, the boundary between the training stage and the inference stage — from logits to loss and to prediction — is marked. The detailed source code, the algebraic derivation, and a PyTorch example are collected in the appendices at the end of the article, for reference when a deeper dive is needed.
+:::
+
+## What a Classification Head Must Do
+
+After the multi-layer convolution and [downsampling](./downsampling-in-cnns) of the backbone network, what is obtained is a three-dimensional feature tensor of shape $C \times H \times W$ (ignoring the batch dimension for now). The $C$ channels correspond to different local visual patterns or high-level semantic concepts, while the two spatial dimensions $(H, W)$ preserve the positional distribution of these responses over the image plane.
+
+However, the output required by an image-level classification task is not a spatial map but a one-dimensional vector of length $K$, representing the scores of the input image with respect to $K$ preset categories (usually called logits). This output vector must satisfy two conditions: its dimension is fixed at $K$, and it is independent of the original spatial resolution $(H, W)$ of the input image.
+
+The classification head (Classification Head) therefore has to perform two structurally different jobs. The first is **spatial aggregation (Spatial Aggregation)**, which compresses or reorganizes the $C \times H \times W$ three-dimensional tensor into a fixed-length one-dimensional feature vector and removes the dependency on the spatial size $(H, W)$. The second is **class mapping (Class Mapping)**, which projects this fixed-length image-level feature vector onto $K$ classes and produces the final class scores.
+
+The following sections analyze the different design choices along these two steps, together with their costs and properties.
+
+## Flattening and Fully Connected Layers
+
+Early classic convolutional networks such as AlexNet and VGG handle spatial features in a very direct way: they perform no dedicated spatial statistics, but flatten the $C \times H \times W$ feature map in order into a one-dimensional vector of length $C \cdot H \cdot W$ (Flatten), and then append fully connected layers for class mapping.
+
+If the feature map has size $512 \times 7 \times 7$, flattening yields a vector of $25088$ dimensions. Early architectures commonly append one or two fully connected layers of 4096 dimensions before mapping to $K$ classes. The first fully connected layer alone, $25088 \to 4096$, already has a weight parameter count above one hundred million, and it usually accounts for the bulk of the total parameter count of the whole network. This not only brings a huge memory and storage overhead, but also makes the classification head extremely prone to overfitting on the training set.
+
+From the standpoint of the representation mechanism, the essence of flatten-plus-fully-connected is **encoding the spatial position into the index of the feature dimension**. The weight matrix assigns an independent connection weight to every channel at every spatial position $(h, w)$. This means the classifier does not merely care whether "a certain feature appears in the image"; it directly depends on "which row and which column of the feature map that feature appears in". This tight coupling brings two direct limitations. First, the input dimension of the weight matrix is hard-coded, so the resolution of the input image must be fixed. Second, when the target shifts position within the image, the activation falls onto a different index, and the classifier has to relearn the corresponding weight combination.
+
+## Choosing Spatial Aggregation: SPP vs. GAP
+
+To escape the constraint of "the input size must be fixed" during spatial aggregation while keeping the parameter scale under control, researchers proposed different spatial aggregation strategies. Using "how much spatial layout information is preserved after aggregation" as the thread, spatial pyramid pooling (SPP) and global average pooling (GAP) can be placed side by side for comparison.
+
+### SPP: Preserving Coarse Spatial Layout
+
+In SPP-net, the problem that spatial pyramid pooling (Spatial Pyramid Pooling, SPP) was originally designed to solve is this: convolutional layers themselves accept inputs of any size, but the fully connected layer immediately following them requires a fixed-length vector. This forced traditional CNNs to crop or stretch the image at the input end, which caused missing content or geometric distortion.
+
+SPP's solution is to insert a multi-scale grid pooling layer between the last convolutional feature map and the fully connected layers. The concrete approach is to predefine several groups of spatial grids of different granularity (for example $\{6 \times 6, 3 \times 3, 2 \times 2, 1 \times 1\}$, a total of $50$ spatial regions, that is, bins). For a feature map of any size $H \times W$, SPP automatically adjusts the pooling window size and stride according to the number of grids (the paper uses max pooling), partitioning the feature map into a fixed number of bins. No matter how the aspect ratio or the resolution of the original image changes, each channel outputs one scalar in each of the $50$ bins, and after concatenation it always yields a fixed vector of length $50C$.
+
+Because it retains multi-level grid partitions ranging from local to global, SPP preserves **coarse spatial layout information** — it can still distinguish whether a feature lies roughly in the upper half, the lower half, or the central region of the image. This property not only improves the robustness of image classification against target deformation, but also allows SPP to extract a fixed-length feature for any candidate box directly from the convolutional feature map of the whole image, serving spatially aware tasks such as object detection.
+
+### GAP: Keeping Only the Global Mean Response per Channel
+
+Global average pooling (Global Average Pooling, GAP) takes a more thorough aggregation approach. It no longer partitions the spatial plane into any grid, but directly computes the arithmetic mean over the entire $H \times W$ spatial plane of each channel. After GAP, the $C \times H \times W$ feature map becomes directly a one-dimensional vector of length $C$, in which each element represents the average activation strength of the corresponding channel over the whole image.
+
+Compared with SPP, GAP entirely abandons the layout information of "which part of the image the feature appears in", keeping only "on average how strong a certain visual pattern is over the whole image". For image-level classification tasks, it is often enough to determine which key semantics exist in the image and how strong they are overall to make a class decision. After the spatial grid and the intermediate high-dimensional fully connected layers are removed, the parameter count of the classification head drops from the tens-of-millions level to the $K \times C$ level, and the structure also naturally supports input images of any size.
+
+## From Image Representation to Class Scores
+
+After GAP aggregates the spatial feature map into a $C$-dimensional image-level representation vector $F$, modern CNN classification heads usually append only a single linear classifier, which directly outputs the scores of $K$ classes. For class $k$, its score is the weighted sum of all channel features plus a bias:
+
+$$s_k = \sum_{c=1}^{C} w_{k, c} F_c + b_k$$
+
+In this expression, the sign and the magnitude of the weight $w_{k, c}$ directly determine the direction and the strength of the contribution that the global average response of the $c$-th channel makes to the score of class $k$. If a channel responds specifically to "bird beak", then its weight on the "sparrow" class is usually positive, while on the "car" class it may be close to zero or negative. The weights of all classes, taken together, form a matrix of shape $K \times C$. Taking the ImageNet-1K task as an example, if the channel count of the last layer of the backbone is $C = 768$, the linear classification head has only $76.9 \times 10^4$ parameters, far lighter than the early fully connected layers that routinely ran into the hundreds of millions.
+
+However, in actual modern network implementations, a normalization layer is often inserted between GAP and the linear classifier, to stabilize the feature distribution and improve training convergence. Taking ConvNeXt as an example, its classification head performs three steps in sequence during the actual forward pass. First it averages the `(N, C, H, W)` feature map over the spatial dimensions, completing GAP and obtaining an `(N, C)` vector. Next it applies layer normalization (`LayerNorm`) to adjust the mean and the variance of the $C$-dimensional feature vector of each sample and applies a learnable scale and bias. Only then is the result fed into the linear layer `nn.Linear` and mapped to the class scores of $K$ classes (see Appendix A for the complete source).
+
+## Recovering Spatial Contribution from Class Scores: CAM
+
+Under a structure as concise as `GAP + Linear`, the network can not only produce image-level class scores but also directly infer which spatial regions contributed to that judgment. This is the core idea of class activation mapping (Class Activation Mapping, CAM).
+
+### Why the Weights Can Directly Combine Spatial Feature Maps
+
+In the simplest `GAP + Linear` structure, with no normalization layer in between, computing the class score involves only two steps: first take the mean over the spatial plane of each channel, then take the weighted sum over the channels according to the class weights. Since both averaging and weighted summation are purely linear operations, their order can be exchanged — **first combine the spatial feature maps of the various channels, weighted by the class weights, into a single two-dimensional heatmap, then take the global average of that heatmap; the result is exactly equal to the original class score** (see Appendix B for the detailed algebraic derivation).
+
+This weighted-combined two-dimensional heatmap is the class activation map (CAM). Each of its pixel values directly quantifies the contribution of the corresponding spatial position to the final class score. Upsampling it bilinearly back to the resolution of the input image highlights the image regions on which the network's class decision depends.
+
+### Preconditions and the Limits in Modern Networks
+
+The original CAM works only under a strict structural precondition: **between the spatial aggregation (GAP) and the linear classification (Linear) there is no nonlinear transformation and no cross-channel statistical normalization**. Only in that case can the linear weights pass through the summation operation and act directly on the spatial feature maps.
+
+Returning to the ConvNeXt example of the previous section, ConvNeXt inserts `LayerNorm` after GAP and before the linear classification. `LayerNorm` computes the mean and the standard deviation over all channels of a single sample and then normalizes them. Since the mean and the standard deviation are jointly determined by all channels of the entire image, and since dividing by the standard deviation introduces a nonlinear cross-channel coupling, the weights of the linear layer now multiply the normalized features rather than the original spatially averaged features. If this layer is ignored and the original CAM formula is applied directly to ConvNeXt, the resulting heatmap no longer strictly corresponds to the spatial decomposition of the class score. For modern networks that contain a normalization layer such as `LayerNorm`, the original CAM formula therefore cannot be applied unconditionally; gradients (such as Grad-CAM) or a corresponding treatment of the normalization layer are required.
+
+## From Logits to Training and Inference
+
+At the implementation level, the endpoint of the classification head is the output of an unnormalized real vector `logits` (of shape `(N, K)`). Around `logits`, the processing of the training stage and of the inference stage has clear boundaries:
+
+- **Training stage**: Pass the `logits` output by the model and the ground-truth class indices `targets` directly to the cross-entropy loss function `nn.CrossEntropyLoss()`. This function automatically computes `log_softmax` first and then the negative log-likelihood internally. Therefore, the `forward` of the model itself should **not** append an extra `Softmax` at the end, otherwise it causes repeated normalization and a loss of numerical precision.
+- **Inference stage**: If only the predicted class label is needed, take the maximum index `argmax` of the `logits` directly, because `Softmax` is a strictly monotonically increasing transform and does not change the index of the maximum. Only when the downstream business needs class probabilities or confidence values should `F.softmax` be explicitly applied to the `logits` (see Appendix C for the complete PyTorch example).
+
+## Appendix
+
+### Appendix A: ConvNeXt Classification Head Source
+
+In `facebookresearch/ConvNeXt/blob/main/models/convnext.py`, the core implementation of feature aggregation and class mapping is as follows:
+
+```python
+def forward_features(self, x):
+    for i in range(4):
+        x = self.downsample_layers[i](x)
+        x = self.stages[i](x)
+    return self.norm(x.mean([-2, -1])) # global average pooling, (N, C, H, W) -> (N, C)
+
+def forward(self, x):
+    x = self.forward_features(x)
+    x = self.head(x)
+    return x
+```
+
+Here `self.norm` is `nn.LayerNorm(dims[-1], eps=1e-6)` and `self.head` is `nn.Linear(dims[-1], num_classes)`.
+
+### Appendix B: Algebraic Derivation of CAM and the Effect of LayerNorm
+
+Consider the simplest `GAP + Linear` structure with no normalization layer, and temporarily ignore the bias term $b_k$. Let the activation value at channel $c$ and spatial position $(x, y)$ of the last convolutional feature map be $f_c(x, y)$. After GAP, the global average response of channel $c$ is:
+
+$$F_c = \frac{1}{H W} \sum_{x, y} f_c(x, y)$$
+
+The score $S_k$ that the linear classifier assigns to class $k$ is:
+
+$$S_k = \sum_{c=1}^{C} w_{k, c} F_c = \sum_{c=1}^{C} w_{k, c} \left( \frac{1}{H W} \sum_{x, y} f_c(x, y) \right)$$
+
+Exchanging the order of summation over finite terms:
+
+$$S_k = \frac{1}{H W} \sum_{x, y} \sum_{c=1}^{C} w_{k, c} f_c(x, y)$$
+
+Defining the class activation map of class $k$ as $M_k(x, y) = \sum_{c=1}^{C} w_{k, c} f_c(x, y)$, we get:
+
+$$S_k = \frac{1}{H W} \sum_{x, y} M_k(x, y)$$
+
+(Note: the original CAM paper omits the constant factor $\frac{1}{H W}$ in its derivation, which does not affect the relative distribution of the heatmap.)
+
+If `LayerNorm` is added after GAP, the features fed into the linear layer become:
+
+$$\hat{F}_c = \gamma_c \frac{F_c - \mu}{\sigma} + \beta_c$$
+
+where $\mu = \frac{1}{C}\sum_{c=1}^C F_c$ and $\sigma = \sqrt{\frac{1}{C}\sum_{c=1}^C (F_c - \mu)^2 + \epsilon}$. Since $\mu$ and $\sigma$ depend on the global statistics of all channels, the linear weights $w_{k, c}$ can no longer pass directly through the statistics to act on an individual spatial position $f_c(x, y)$, and the exact spatial decomposition relation of the original CAM breaks down accordingly.
+
+### Appendix C: PyTorch Example of Logits to Training and Inference
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class SimpleGAPHead(nn.Module):
+    def __init__(self, in_channels: int, num_classes: int):
+        super().__init__()
+        self.fc = nn.Linear(in_channels, num_classes)
+
+    def forward(self, feat_map: torch.Tensor) -> torch.Tensor:
+        # feat_map: (N, C, H, W)
+        pooled = feat_map.mean(dim=(-2, -1))  # GAP -> (N, C)
+        logits = self.fc(pooled)              # class mapping -> (N, K)
+        return logits
+
+# 1. Model forward produces logits
+head = SimpleGAPHead(in_channels=768, num_classes=1000)
+feat_map = torch.randn(4, 768, 7, 7)
+logits = head(feat_map)  # (4, 1000)
+
+# 2. Training stage: compute the loss directly from logits
+targets = torch.randint(0, 1000, (4,))
+criterion = nn.CrossEntropyLoss()
+loss = criterion(logits, targets)
+
+# 3. Inference stage: take argmax or convert to probabilities as needed
+with torch.no_grad():
+    pred_labels = logits.argmax(dim=-1)          # only class labels needed
+    pred_probs = F.softmax(logits, dim=-1)       # call only when a probability distribution is needed
+```

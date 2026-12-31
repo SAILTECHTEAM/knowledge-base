@@ -1,0 +1,89 @@
+---
+sidebar_position: 3
+title: "TRN: Temporal Relational Reasoning"
+description: "Temporal Relation Networks: explicitly modeling ordered temporal relations and causal sequences across multi-scale frame tuples."
+---
+
+# 2D CNN Video Understanding Series (2) TRN: Temporal Relational Reasoning
+
+> Series: 2D CNN Video Understanding Series (2) TRN
+> Paper: Zhou et al., *Temporal Relational Reasoning in Videos*, ECCV 2018.
+> Previous: [TSN: Temporal Segment Sampling](./tsn) | Next: [TSM: Temporal Shift Module](./tsm)
+
+As shown in [TSN: Temporal Segment Sampling](./tsn), TSN covers an entire video at low computational cost via sparse segment sampling. However, its structure has a fundamental flaw: TSN splits a video into segments, samples one frame per segment, and averages their predictions. Because averaging is mathematically symmetric, reversing or permuting the input frames leaves the output completely unchanged.
+
+In short, TSN discards the defining property of video: temporal order. To address this limitation, Bolei Zhou et al. at MIT proposed TRN (Temporal Relation Network). Whereas TSN focuses on observing the whole video cheaply, TRN enables the model to reason over the sequential order of frames.
+
+## Core Motivation
+
+Many video actions cannot be distinguished by object presence alone. Figure 1 in the original paper shows two frames: cans standing before stacking, and collapsed cans afterward. A human immediately infers what happened between them, but a network inspecting each frame in isolation cannot determine that someone knocked them over. Similarly, "putting something into a drawer" and "taking something out of a drawer" contain nearly identical static frames and can only be separated by sequence order.
+
+TSN asks "what objects co-occur across these frames?" and captures object co-occurrence. TRN asks "what happens in order across these frames?" and captures temporal relations. To preserve directionality, TRN replaces orderless average pooling with relational operations that explicitly enforce chronological order.
+
+## Mechanism
+
+TRN adapts the Relation Network from visual question answering, where it modeled relative spatial positions between objects, to the temporal dimension to model causal relationships across time slices. Figure 2 from the original paper shows sampled frames fed into relation modules of different orders; the diagram illustrates parts of the 2-frame, 3-frame, and 4-frame relations, and higher-order relations accumulate in the same manner.
+
+![TRN Multi-Scale Temporal Relation Network](https://ar5iv.labs.arxiv.org/html/1711.08496/assets/framework.png)
+
+### Two-Frame Relation
+
+Consider a sequence of discrete frame features $(f_1, f_2, \dots, f_m)$ extracted by a convolutional backbone. For any pair of time steps $f_i$ and $f_j$, a multi-layer perceptron (MLP) $g_\theta$ extracts the pairwise transition relation. All valid pairwise relation vectors are summed and passed through a second MLP $h_\phi$ to produce class scores:
+
+$$T_2(V) = h_\phi\left(\sum_{i<j} g_\theta(f_i, f_j)\right)$$
+
+The key constraint is the summation condition $i < j$.
+
+The inequality $i < j$ forces every evaluated frame pair to respect strict temporal order. Because $g_\theta(f_i, f_j)$ receives an ordered concatenation of features, its output is asymmetric: $g_\theta(f_i, f_j) \neq g_\theta(f_j, f_i)$. This asymmetry enables the model to distinguish "punching then retracting" from "retracting then punching." It marks the fundamental representational divergence from TSN: relational computation is inherently directional, whereas average pooling erases direction.
+
+### Multi-Scale Temporal Relations
+
+Real-world actions span multiple temporal scales. Some actions are short bursts determined by subtle displacements over two or three frames; others evolve over seconds across phases such as preparing, launching, and finishing.
+
+Computing only 2-frame relations restricts the model to local transitions and misses global progression. TRN therefore introduces the Multi-Scale Temporal Relation module (Multi-Scale TRN), which runs relation modules from 2-frame up to $N$-frame tuples (typically $N=8$) in parallel and sums their output scores directly:
+
+$$MT_N(V) = T_2(V) + T_3(V) + \dots + T_N(V)$$
+
+Each sub-module $T_k$ maintains independent parameters $g_\theta^{(k)}$ and $h_\phi^{(k)}$ and operates over all ordered $k$-tuples satisfying $i_1 < i_2 < \dots < i_k$.
+
+Summing scores element-wise rather than averaging them is deliberate. If scores were averaged, uninformative noise at longer scales would dilute strong discriminative signals captured at shorter scales. Direct summation allows each temporal scale to contribute independently without suppressing the others.
+
+## Experimental Evidence
+
+To verify that temporal modeling delivers real gains, the paper presents two key experiments on the temporally sensitive Something-Something-V1 dataset.
+
+The first experiment ablates the number of sampled frames using identical single-stream RGB inputs, scaling from 2 to 7 frames:
+
+| Sampled Frames | TSN Top-1 (%) | TRN Top-1 (%) |
+| :--- | :--- | :--- |
+| 2 | 16.72 | 22.23 |
+| 3 | 17.30 | 26.22 |
+| 5 | 18.11 | 30.39 |
+| 7 | 18.48 | 31.01 |
+
+TSN's accuracy curve is nearly flat, gaining only 1.76 percentage points from 2 frames to 7 frames because unordered averaging merely collects more static snapshots without adding ordering cues. By contrast, TRN climbs steadily from 22.23% to 31.01%: more sampled frames create more ordered temporal tuples, strengthening TRN's capacity to infer cross-frame causality.
+
+The second experiment identifies the dataset regimes where temporal modeling matters by comparing TSN-style average pooling against TRN-style relation pooling across six benchmarks:
+
+| Dataset Type | Dataset | Average Pooling Top-1 (%) | Relation Pooling Top-1 (%) |
+| :--- | :--- | :--- | :--- |
+| Web videos (scene-dominated) | UCF101 | 82.69 | 83.83 |
+| Web videos (scene-dominated) | Kinetics | 63.34 | 63.18 |
+| Web videos (scene-dominated) | Moments | 24.11 | 25.94 |
+| Crowdsourced actions (temporal-dominated) | Something-V1 | 19.53 | 34.44 |
+| Crowdsourced actions (temporal-dominated) | Jester | 85.41 | 95.31 |
+| Crowdsourced actions (temporal-dominated) | Charades | 11.32 | 25.20 |
+
+On open-domain web videos such as UCF101 and Kinetics, the two pooling methods perform almost identically; relation pooling even trails by 0.16 percentage points on Kinetics. Actions in these datasets strongly correlate with static scene context—seeing a grass pitch and goalpost suffices to classify soccer without analyzing motion sequence.
+
+On crowdsourced datasets such as Something-V1 and Jester, backgrounds are uniform and action recognition depends strictly on temporal causality. TRN achieves decisive gains, rising from 19.53% to 34.44% on Something-V1 and from 85.41% to 95.31% on Jester.
+
+Frame-shuffling experiments further confirm this behavior: randomly permuting frame order sharply degrades TRN's accuracy on Something-Something while leaving UCF101 largely unaffected.
+
+## Limitations
+
+Although TRN successfully restores temporal ordering, it retains a structural limitation.
+
+TRN performs temporal modeling strictly on top of the convolutional backbone, making it a late-fusion architecture. It extracts single-frame feature vectors independently before computing relations between them. Consequently, it captures coarse transitions between discrete sampled points but cannot model fine-grained continuous motion between adjacent frames (such as continuous limb trajectories).
+
+Because top-level discrete modeling hits a ceiling, the natural next step is pushing temporal interaction inside the backbone's intermediate feature layers. [TSM: Temporal Shift Module](./tsm) follows this path by shifting subsets of feature channels along time, raising single-stream 8-frame accuracy on Something-V1 to 45.6% and substantially outperforming TRN.

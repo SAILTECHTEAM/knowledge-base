@@ -1,0 +1,615 @@
+---
+sidebar_position: 9
+title: "深层 CNN 的训练"
+description: "归一化与残差连接：批归一化、层归一化、实例归一化与组归一化的差别，以及残差拓扑如何塑造梯度传播。"
+---
+
+# 深层 CNN 的训练
+
+:::info[导读]
+本文讨论一个贯穿深层卷积神经网络设计的核心工程问题：当我们试图通过堆叠更多卷积层来增强网络的表征能力时，优化算法为什么会在训练集上受阻？我们又该怎样在层内和层间改造计算流程，让增加的层真正能够被顺利训练？
+
+全文按照技术解决逻辑展开：首先讨论增加网络深度的动机，厘清表达能力与可训练性之间的鸿沟；第二部分进入单层内部，以批归一化（Batch Normalization，BN）为例拆解均值、方差统计维度与可学习仿射变换，辨析其对训练动态的真实影响机制；第三部分在统一的四维张量视角下横向对比批归一化、层归一化（Layer Normalization，LN）与组归一化（Group Normalization，GN）的统计范围与适用约束；第四部分将视线移至层间连接，剖析深层普通网络的退化现象，推导残差连接将“拟合恒等”重构为“残差逼近零”的参数化转变；第五部分分析残差拓扑对信息流与梯度流的保护作用，并梳理投影匹配与残差分支设计；第六部分汇合归一化与残差连接，并排比较 post-activation 与 pre-activation 中算子位置对恒等直通路径的影响；文末附录给出数学推导细节与包含两种激活次序的 PyTorch 参考实现。
+:::
+
+## 为什么希望增加网络深度
+
+在讨论怎样改善训练之前，我们首先需要回答：为什么在计算机视觉任务中，研究者天然有动力把卷积神经网络做深？这一动机并非盲目预设“越深越好”，而是源于卷积算子分层提取特征的计算特性。
+
+### 连续特征变换与假设空间容量
+
+在单层卷积中，卷积核通过局部感受野内的加权求和与非线性激活，提取出诸如边缘、色块、简单纹理等低阶几何基元（详见 [卷积层机制](./convolution-in-cnns)）。单层算子的几何跨度有限，其所能完成的特征变换只能覆盖局部的线性组合与单次阈值截断。
+
+若要从原始像素中识别出“车轮”、“狗脸”乃至“整辆卡车”这样具有复杂空间构型与语义抽象度的高阶概念，网络必须对特征进行连续的多步变换：
+
+$$x_1 = \sigma(W_1 * x_0), \quad x_2 = \sigma(W_2 * x_1), \quad \dots, \quad x_L = \sigma(W_L * x_{L-1})$$
+
+随着层数 $L$ 的递增，嵌套的非线性函数层层复合，使得整张网络能够拟合的函数族（假设空间）容量发生显著跃迁。虽然万能近似定理（Universal Approximation Theorem）表明具有足够宽度的单隐藏层前馈网络理论上能逼近紧集上的任意连续函数，但在实践中，浅层宽网络为了表达复杂的层级逻辑，所需的神经元数量往往随着问题复杂度呈指数级扩张；而深层网络通过特征的多级复用，能够以多项式级别的参数量表达同样的层级函数组合。
+
+与此同时，深层结构配合网络中途的[下采样](./downsampling-in-cnns)操作，使得深层特征图上的每一个神经元覆盖的输入图像空间范围（理论与有效感受野）迅速放大，能够捕获更大尺度的上下文约束。这促使网络自底向上建立自然的层次化表征：浅层聚焦通用、局部的纹理，中层组合物体的局部构件，深层汇聚为全局抽象语义。
+
+### 表达能力与可训练性的鸿沟
+
+然而，所有关于“深层网络表达能力更强”的理论论证，其立论基础都在于**假设空间的存在性**——即参数流形中客观存在某个权重组合，能够表达出优秀的分类函数。
+
+但这立刻引出一个关键的矛盾：**网络在数学上能够表示某种映射，绝不意味着基于梯度的随机优化算法就能够顺利找到该解**。
+
+当层数增加时，连续的矩阵相乘、非线性激活与空间变换会带来两大优化阻碍：
+
+- **层内数值分布的波动**：前层权重的微小扰动，经过数十层的连续相乘与非线性放大后，传递到后层时可能引起激活值尺度的剧烈偏移或饱和截断；
+- **层间梯度的传播衰减或畸变**：反向传播依赖链式法则的雅可比矩阵连乘，层数过深极易引发数值极小化或方向恶化，导致浅层权重难以获得有效的监督信号。
+
+因此，解决深层 CNN 训练的核心任务，并不是继续扩大网络的理论容量，而是**改造前向数值计算与反向梯度的传播条件，使得增加的层真正能够被优化器驱动**。在现代 CNN 架构中，这一任务被清晰地拆解为两个维度的配合：**层内数值尺度的归一化控制**，以及**层与层之间信息流的残差拓扑重构**。
+
+## 归一化：先看每一层内部的计算
+
+为了让深层网络可训练，最直观的切入点是考察每一个卷积层内部输出的数值质量。如果每一层的激活值在经过非线性激活之前就已经发生了严重的均值漂移或尺度发散，后续的层就必须持续去适应不可预测的输入尺度。
+
+**批归一化（Batch Normalization，BN）** 是现代 CNN 最标准的层内归一化算子。下面我们以标准的 2D 卷积特征张量为例，考察其完整的计算细节。
+
+### 计算维度与标准化过程
+
+假设某个卷积层输出一个四维特征张量 $X \in \mathbb{R}^{N \times C \times H \times W}$，其中 $N$ 为当前 mini-batch 的样本数量，$C$ 为特征通道数，$H$ 与 $W$ 分别为特征图的高与宽。
+
+批归一化的核心设计原则是：**每个通道独立进行归一化，且在空间维度与样本维度上联合统计**。
+
+对于指定的通道 $c \in \{1, 2, \dots, C\}$，参与统计的元素集合包含了当前 mini-batch 中所有 $N$ 个样本在该通道上所有 $(H, W)$ 空间位置上的数值。该集合的元素总数为：
+
+$$m = N \times H \times W$$
+
+对通道 $c$，计算当前 mini-batch 的标量均值 $\mu_c$ 与标量方差 $\sigma_c^2$：
+
+$$\mu_c = \frac{1}{m} \sum_{n=1}^N \sum_{h=1}^H \sum_{w=1}^W X_{n, c, h, w}$$
+
+$$\sigma_c^2 = \frac{1}{m} \sum_{n=1}^N \sum_{h=1}^H \sum_{w=1}^W (X_{n, c, h, w} - \mu_c)^2$$
+
+在求出通道统计量后，对该通道内每一个空间位置的元素进行零均值、单位方差标准化：
+
+$$\widehat{X}_{n, c, h, w} = \frac{X_{n, c, h, w} - \mu_c}{\sqrt{\sigma_c^2 + \epsilon}}$$
+
+公式中的 $\epsilon > 0$（通常取 $10^{-5}$）是一个极小的数值常数，用于防止方差极小时除以零导致数值未定义，同时增强分母求导时的数值稳定性。
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    X["输入通道切片 X_{:, c, :, :}<br/>形状: (N, H, W)"] --> STAT["计算通道均值 μ_c 与方差 σ_c²<br/>样本数 m = N × H × W"]
+    STAT --> NORM["标准化: x̂ = (x - μ_c) / √(σ_c² + ε)"]
+    NORM --> AFFINE["仿射变换: y = γ_c · x̂ + β_c<br/>可学习参数 γ_c, β_c"]
+    AFFINE --> OUT["输出通道切片 Y_{:, c, :, :}"]
+```
+
+### 可学习仿射变换的作用
+
+单纯将激活分布强制压缩至零均值与单位方差，会带来一个副作用：它粗暴地剥夺了特征原有的尺度表达能力。以激活函数（如 Sigmoid 或 Tanh）为例，强行将输入限制在 0 附近会使数据几乎完全落在近似线性的平缓区域，从而破坏非线性激活的非线性表达潜力；即使对于 ReLU，非负截断也会因零均值化而把固定比例的特征丢弃。
+
+为了恢复网络必要的表征自由度，BN 在标准化之后引入了一对与通道维度对齐的**可学习参数**——缩放系数 $\gamma_c$（scale）和平移系数 $\beta_c$（shift）：
+
+$$Y_{n, c, h, w} = \gamma_c \widehat{X}_{n, c, h, w} + \beta_c$$
+
+对于包含 $C$ 个通道的层，BN 仅额外引入了 $2C$ 个可学习标量参数（$\gamma, \beta \in \mathbb{R}^C$）。
+
+这对参数的关键意义在于**把“维持标准尺度”设定为一个优化基准，而非不可打破的硬约束**：
+
+- 如果优化器认为某一层保持零均值、单位方差最有利于训练，它可以让 $\gamma_c \approx 1, \beta_c \approx 0$；
+- 如果网络经由反向传播学到该层恢复原本的未归一化状态表征更优，优化器只需将参数更新为 $\gamma_c = \sqrt{\sigma_c^2 + \epsilon}$ 以及 $\beta_c = \mu_c$，便能无损还原输入特征 $X$。
+
+### 训练与推理时的统计量切换
+
+在训练模式下，BN 每次前向计算所用的 $\mu_c, \sigma_c^2$ 均实时取自当前这一个 mini-batch。这导致同一个样本在不同的 batch 组合中前向传播时，由于拼合的其他样本不同，其归一化后的输出值存在细微随机扰动。
+
+但在模型部署与推理阶段，输入往往是单张图像（$N=1$），此时无法计算样本间的方差（分母为 0）；且推理预测必须具有确定性，同一张图像的输出绝不能依赖于它和哪些样本一起送入网络。
+
+为此，BN 在训练过程中同步维护全数据集统计量的**指数移动平均（Exponential Moving Average，EMA）**，作为总体均值与方差的无偏估计：
+
+$$\mu_{\text{run}} \leftarrow (1 - \text{momentum}) \cdot \mu_{\text{run}} + \text{momentum} \cdot \mu_{\text{batch}}$$
+
+$$\sigma_{\text{run}}^2 \leftarrow (1 - \text{momentum}) \cdot \sigma_{\text{run}}^2 + \text{momentum} \cdot \sigma_{\text{batch}}^2$$
+
+在进入评估/推理模式（如 PyTorch 的 `model.eval()`）后：
+
+1. 冻结所有参数更新，不再计算当前 batch 的瞬时统计量；
+2. 直接调用预先沉淀的全局统计量 $\mu_{\text{run}}, \sigma_{\text{run}}^2$ 代替 $\mu_c, \sigma_c^2$ 进行标准化；
+3. 此时整个 BN 层退化为一个完全线性的点乘与偏置操作，甚至可以在推理前直接与前置的卷积权重进行静态融合（Conv-BN Folding），在推理计算图中被完全消除。
+
+### BN 对训练的影响机制：事实与解释
+
+早期文献常将 BN 的有效性单一归因于“减少了内部协变量偏移（Internal Covariate Shift，ICS）”。但后来的深入研究（如 Santurkar et al., NeurIPS 2018）表明，这一解释缺乏严密的因果支撑。在技术分析中，我们需要将**计算事实**、**实验现象**与**机制解释**清晰地区分开来：
+
+- **确凿的计算事实**：
+  - BN 使得特征尺度对权重核的绝对缩放不敏感。若将某层卷积核放大 $k$ 倍（$W \to k W$），由于均值放大 $k$ 倍、标准差也放大 $k$ 倍，在分式相除中标量 $k$ 被精确约分（$\frac{k X - k \mu}{k \sigma} = \widehat{X}$），前向标准化特征保持不变。
+  - 在反向传播中，对权重梯度的尺度反比于权重本身的模长（$\frac{\partial Y}{\partial (kW)} = \frac{1}{k} \frac{\partial Y}{\partial W}$）。这意味着较大的权重会自发减小其有效学习率，天然遏制了权重持续膨胀带来的梯度爆炸风险。
+- **观察到的实验现象**：
+  - 网络可以使用大得多的学习率进行训练，且对参数随机初始化的尺度敏感度显著下降；
+  - 训练收敛速度通常快数倍，对梯度裁剪和超参数微调的依赖大幅减轻。
+- **机制层面的共识解释**：
+  - **平滑了损失曲面**：BN 的主要贡献在于约束了损失函数及其梯度的 Lipschitz 常数，使得损失曲面的局部几何形态更具预测性（梯度方向更加稳定、曲率跳变更小），从而允许一阶优化器以更大的步长安全探索，而不至于跌入震荡。
+
+## 不同 norm 的区别在哪里
+
+BN 虽是卷积网络的首选，但它的核心弱点在计算定义中已经暴露无遗：**它的统计量强依赖于 batch size $N$**。
+
+在诸如高分辨率图像分割、目标检测或长视频理解等任务中，由于显存限制，每个 GPU 上的 batch size 可能被迫缩小到 2 甚至 1。此时基于极少样本计算出的 $\mu_c, \sigma_c^2$ 具有极大的抽样方差，训练波动剧烈，且训练集统计量与全局统计量偏差巨大，导致测试性能急剧崩塌。
+
+为此，学术界提出了多组不同的归一化变体。所有这些方法共享完全一致的形式（标准化 + 仿射缩放平移），其本质区别仅在于：**在四维张量 $X \in \mathbb{R}^{N \times C \times H \times W}$ 的哪些维度上划分子集计算均值与方差**。
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    subgraph BN_BOX [Batch Norm: 跨样本, 逐通道]
+        direction TB
+        B1["统计范围: (N, H, W)<br/>独立维度: C"]
+        B2["均值/方差数量: C 个标量"]
+        B3["依赖 Batch 大小: 是"]
+    end
+
+    subgraph LN_BOX [Layer Norm: 单样本, 跨全通道]
+        direction TB
+        L1["统计范围: (C, H, W)<br/>独立维度: N"]
+        L2["均值/方差数量: N 个标量"]
+        L3["依赖 Batch 大小: 否"]
+    end
+
+    subgraph GN_BOX [Group Norm: 单样本, 跨组内通道]
+        direction TB
+        G1["统计范围: (C/G, H, W)<br/>独立维度: (N, G)"]
+        G2["均值/方差数量: N × G 个标量"]
+        G3["依赖 Batch 大小: 否"]
+    end
+
+    BN_BOX ~~~ LN_BOX ~~~ GN_BOX
+```
+
+### 统计对象的横向对比
+
+为了精确核对三种主流归一化方法的边界，我们统一定义其统计集合 $\mathcal{S}$：
+
+$$\mu = \frac{1}{|\mathcal{S}|} \sum_{i \in \mathcal{S}} x_i, \quad \sigma^2 = \frac{1}{|\mathcal{S}|} \sum_{i \in \mathcal{S}} (x_i - \mu)^2$$
+
+1. **批归一化（Batch Normalization，BN）**：
+   - **统计集合**：$\mathcal{S}_{\text{BN}} = \{(n, h, w) \mid 1 \le n \le N, 1 \le h \le H, 1 \le w \le W\}$。
+   - **统计对象**：单个通道内跨越所有样本和空间位置的像素点。统计量形状为 $(1, C, 1, 1)$。
+   - **核心特征**：打通样本边界进行计算。
+2. **层归一化（Layer Normalization，LN）**：
+   - **统计集合**：$\mathcal{S}_{\text{LN}} = \{(c, h, w) \mid 1 \le c \le C, 1 \le h \le H, 1 \le w \le W\}$。
+   - **统计对象**：单个样本内跨越所有通道和空间位置的像素点。统计量形状为 $(N, 1, 1, 1)$。
+   - **核心特征**：完全在单个样本内部计算，统计量与 $N$ 的大小彻底解耦。
+3. **组归一化（Group Normalization，GN）**：
+   - **统计集合**：将总通道数 $C$ 划分为 $G$ 个互不重叠的通道组（每组通道数 $C/G$），$\mathcal{S}_{\text{GN}} = \{(c, h, w) \mid c \in \text{Group}_g, 1 \le h \le H, 1 \le w \le W\}$。
+   - **统计对象**：单个样本内、同一通道组内的所有空间像素点。统计量形状为 $(N, G, 1, 1)$。
+   - **核心特征**：在单样本计算的前提下，避免了 LN 跨全部通道求均值带来的语义模糊。
+
+### 特性与适用条件核对
+
+| 归一化方法 | 统计维度集合 | 统计标量总数 | 是否依赖 Batch 大小 | 训练与推理行为是否一致 | 主流适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BatchNorm (BN)** | $(N, H, W)$ | $C$ | **是**（强依赖，小 batch 表现差） | **不一致**（推理使用全局滑动均值） | 标准视觉分类骨干（batch 大于 16~32） |
+| **LayerNorm (LN)** | $(C, H, W)$ | $N$ | **否** | **完全一致** | NLP、Transformer 序列模型、ViT、部分小卷积核网络 |
+| **GroupNorm (GN)** | $(C/G, H, W)$ | $N \times G$ | **否** | **完全一致** | 目标检测、实例分割等受显存限制的小 batch 视觉模型 |
+
+在经典 CNN 中，不同通道的卷积核通常专注于检测不同类型的空间特征（如横向边缘、绿色色块等），各通道在空间上的激活响应往往具有截然不同的物理量纲与方差。如果在全通道上统一计算均值和方差（如 LN），容易拉平不同通道间的相对激活差异，因此早期标准 CNN 上 LN 的表现通常弱于 BN。
+
+而 GN（Wu & He, ECCV 2018）在保持“样本内独立计算”优势的同时，将相关联的特征通道分在同一组内进行归一化，成功解决了小 batch 下 CNN 训练困难的问题。
+
+经过这一番梳理可以看出：**归一化技术成功把每一层输出的数值尺度稳定在可控区间内，解决了因前向乘积发散或截断导致的优化崩溃**。
+
+但这只解决了“层内”的问题。当网络深度从二十层进一步扩展到五十层、一百层乃至上千层时，新的障碍在**层间连接拓扑**上爆发了。
+
+## 残差连接：再看层与层怎样连接
+
+即使每一层都有 BN 保障数值尺度不爆炸，在网络层数达到四五十层时，研究者依然观察到一个反常的现象：网络不仅没有变强，反而出现了收敛困难。
+
+### 退化现象：训练误差的反常升高
+
+直觉上，当一个深层复杂模型在测试集上表现很差时，我们通常首先怀疑是发生了**过拟合（Overfitting）**——即参数量过多导致模型把训练样本的噪声都记住了，从而失去了在新数据上的泛化能力。
+
+但过拟合有一个最核心的诊断特征：**训练集误差持续下降并趋于极低，唯独验证集或测试集误差掉头上升**。
+
+然而在深层普通卷积网络（Plain Net）中观察到的现象完全不同。何恺明等人在 ResNet 原始论文（He et al., CVPR 2016）中展示了对比实验：在设计良好且已配备 BN 的 20 层普通网络基础上，保持层级结构不变，直接简单地增加层数到 56 层。实验结果表明：**56 层的普通网络不仅在验证集上错误率更高，其在训练集上的误差同样显著高于 20 层的浅层网络**。
+
+这种“随着深度增加，准确率迅速恶化，且退化并非由过拟合引起”的现象，被称为**退化问题（Degradation Problem）**。训练集误差本身就已经居高不下，这表明问题出在**优化过程受阻**——优化算法连训练集本身都无法有效拟合。
+
+### 恒等映射的疑问与残差参数化
+
+退化问题之所以令研究者困惑，是因为它在逻辑上违背了结构构造上的最基本推论。
+
+我们可以进行一个简单的思想实验（Construction by Design）：假设已经存在一个训练良好的 20 层浅层网络，其参数配置记为 $\Theta_{20}$。现在我们构造一个 56 层的深层网络，前 20 层的结构与参数完全复刻这套配置；而对于后续额外追加的 36 层，我们**全部将其配置为恒等映射（Identity Mapping）**，即每一层只负责把输入原封不动地传向下一层：
+
+$$H(x) = x$$
+
+如果能够做到这一点，这个 56 层的网络在输出上应当与原本的 20 层网络完全等价，其训练误差绝对不应该高于 20 层的版本。换句话说，深层网络对应的函数搜索空间，在集合包含关系上**严格包含了浅层网络的假设空间**。
+
+既然不劣于浅层的解在参数空间中客观存在，为什么梯度下降算法在从头训练 56 层网络时，没有找到这个平凡的恒等解？
+
+这里的核心症结在于：**“解在参数空间中存在”与“基于一阶梯度的局部优化器能够沿着非凸损失曲面找到该解”是完全不同的两件事**。
+
+在普通的卷积层中，一个标准的变换单元通常包含带有偏置的权重矩阵与非线性激活函数：
+
+$$\mathcal{F}(x) = \sigma(W * x + b)$$
+
+如果我们希望这个变换在整个输入定义域上处处精确表现为恒等映射 $\mathcal{F}(x) = x$，参数空间面临极其严苛的约束：权重核 $W$ 必须退化为一个中心为 1、其余位置全为 0 的冲激脉冲；偏置 $b$ 必须精确为 0；激活函数 $\sigma$（如 ReLU）不能在负半轴截断任何特征响应。
+
+在随机梯度下降的高维非凸优化中，权重通常采用以零为中心的高斯分布随机初始化。让多个连续堆叠的卷积层同时通过梯度反向传播，将权重协同调整为严格匹配的脉冲恒等卷积核，其概率在参数流形中极度微弱。相反，当深度达到几十层时，多个连续非线性变换的复合会使损失超曲面变得异常崎岖，散落着大量的局部极小值与鞍点。优化算法在起点处就被困在次优解中，根本无法自发“退化”为浅层模型。
+
+何恺明等人的关键转折点在于：不再强求权重层直接拟合目标映射 $H(x)$，而是将目标映射拆解为两部分：输入自身的恒等传递，以及网络需要学习的差量——即**残差（Residual）**：
+
+$$F(x) := H(x) - x$$
+
+通过在原本的非线性变换分支旁并联一条跳跃连接（Shortcut Connection / Skip Connection），网络的总输出变为两者逐元素相加：
+
+$$H(x) = F(x) + x$$
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart LR
+    X[输入 x] --> F1[权重层 / 卷积]
+    F1 --> F2[归一化与激活]
+    F2 --> F3[权重层 / 卷积]
+    X ---->|恒等捷径 Identity Shortcut| ADD((+))
+    F3 -->|残差分支 F x| ADD
+    ADD --> OUT[输出 H x = F x + x]
+```
+
+这种代数形式的改写，在结构上带来了根本性的优化优势：
+
+- 如果某个中间阶段已经提取到了完备的判别特征，后续的额外层在当前任务下实际上并不需要引入新的特征变形，此时最理想的策略就是保持现状；
+- 在 $H(x) = x + F(x)$ 的拓扑下，网络若想让这个模块等价于恒等映射，不再需要将卷积核拟合为复杂的脉冲响应，而**只需要将残差分支的权重驱动为全零**，即令 $F(x) \to 0$；
+- 现代神经网络采用广泛的权重衰减（Weight Decay，即 $L_2$ 正则化），其优化目标天然偏好把参数推向绝对值较小的零点附近。将“逼近恒等”重构为“逼近全零”，使网络的先验偏置与正则化惩罚方向完全吻合，极大降低了优化器在冗余深度上维持恒等传递的门槛。
+
+## 残差结构怎样影响信息与梯度传播
+
+理解了残差参数化之后，我们进一步从前向数据流与反向梯度流两个方向，定量分析残差结构如何打破长程链式连乘的束缚。
+
+### 理想恒等捷径的前向与反向传播
+
+为了观察最清晰的数学形式，我们先考察没有相加后激活函数的理想残差块堆叠形态。设网络由多个残差单元连续连接，第 $l$ 个单元的输入为 $x_l$，输出为 $x_{l+1}$：
+
+$$x_{l+1} = x_l + F_l(x_l, \mathcal{W}_l)$$
+
+利用递推关系，从任意浅层 $l$ 到任意深层 $L$（满足 $L > l$），前向传播的值可以直接展开为累加和形式：
+
+$$x_L = x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+这一公式表明：**任意深层 $x_L$ 的特征都可以直接看成浅层特征 $x_l$ 加上沿途所有残差分支输出的线性叠加**。浅层信息不再需要经过多层权重矩阵的逐层连乘衰减，而是通过捷径通道直接投递到深层。
+
+现在应用微积分链式法则，考察总损失 $\mathcal{E}$ 对浅层特征 $x_l$ 的梯度流动。设反向传播从损失函数出发，深层梯度为 $\frac{\partial \mathcal{E}}{\partial x_L}$，则浅层梯度为：
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \frac{\partial x_L}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \left( I + \frac{\partial}{\partial x_l} \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i) \right)$$
+
+若将单个残差单元 $x_{l+1} = x_l + F_l(x_l)$ 的局部雅可比矩阵展开，其形式为：
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = I + J_{F_l}(x_l)$$
+
+其中 $I$ 为单位矩阵，$J_{F_l}(x_l) = \frac{\partial F_l}{\partial x_l}$ 为残差函数对输入的雅可比矩阵。这两个梯度公式揭示了残差网络反向传播的核心特征：
+
+1. **恒等梯度通道的保底作用**：括号内部恒含有一项单位矩阵 $I$。这意味着，深层的反向梯度 $\frac{\partial \mathcal{E}}{\partial x_L}$ 可以不受任何连乘矩阵的缩放阻碍，直接完整地沿着捷径通道回传给浅层 $x_l$；
+2. **打破梯度连乘消失机制**：在无残差连接的普通网络中，梯度流是沿途各层雅可比矩阵的连乘式 $\prod J_{l}$。如果大量层的奇异值小于 1，乘积就会随深度呈指数级收敛于零。而在残差网络中，梯度被拆解为 $I$ 与残差导数的加和，即使残差分支的雅可比矩阵很小（$\|J_{F}\| \ll 1$），总梯度依然由单位项 $I$ 兜底；
+3. **协同更新**：浅层权重接收到的更新信号不会被中途深层的变动完全屏蔽，使得浅层与深层能够在相同的优化时钟下平稳更新。
+
+### 形状相同时的恒等捷径
+
+在残差块的逐元素相加（$y = x + F(x)$）中，加法算子要求两个输入张量在显存中具有完全一致的几何维度，即通道数相等（$C_{\text{in}} = C_{\text{out}}$）且空间高宽一致（$H_{\text{in}} = H_{\text{out}}, W_{\text{in}} = W_{\text{out}}$）。
+
+当特征图的分辨率和通道数不变时，捷径分支是一条纯粹的直通连线，不包含任何可学习权重，不消耗算力与内存参数：
+
+$$y = x + F(x)$$
+
+这是残差单元在绝大部分层级中的标准形态，严格保持了前文推导中单位矩阵 $I$ 的梯度穿透性质。
+
+### 改变通道数或分辨率时的投影捷径
+
+在标准的 CNN 架构中，网络为了扩大感受野并压缩计算量，每隔若干个块就需要执行一次空间下采样（通常长宽对半收缩，步幅 $S=2$），同时为了补偿空间信息的损失，通道数通常相应翻倍（例如从 64 扩展到 128）。
+
+此时输入 $x$ 的形状为 $(C_{\text{in}}, H, W)$，而残差分支输出的形状为 $(C_{\text{out}}, H/2, W/2)$，两条路径无法直接执行逐元素相加。
+
+为了完成尺寸对齐，捷径分支必须进行投影匹配：
+
+$$y = W_s x + F(x)$$
+
+现代工程实现普遍采用 **$1 \times 1$ 卷积投影（Projection with $1 \times 1$ Conv）**：在捷径上设置一个卷积核为 $1 \times 1$、步幅为 2 的卷积层（后接 BN），通过可学习参数同时完成特征图的空间跨步缩放与通道维度翻倍。
+
+需要特别强调的是：**一旦在捷径上引入了带权重的线性投影，捷径本身的局部雅可比矩阵就不再是纯粹的单位矩阵 $I$，而是投影矩阵的转置 $W_s^T$**。这意味着理想的恒等穿透被局部打断。因此，投影捷径通常只在每个分辨率阶梯（Stage）的第一层过渡位置使用一次，随后的所有块立即切回纯恒等捷径，以确保整张网络绝大部分路径依然由无损的恒等数据流主导。
+
+### BasicBlock 与 Bottleneck 的残差分支
+
+残差函数 $F(x)$ 本身由哪些卷积层构成？残差连接对分支内部的层数与拓扑并没有限制。针对不同的深度与算力约束，ResNet 体系演化出了两种标准的内部结构：
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'fontSize': '12px' }}}%%
+flowchart TD
+    subgraph BB [BasicBlock: 用于 ResNet-18 / 34]
+        direction TB
+        in1[输入通道 C] --> c1["3x3 卷积, 通道 C"]
+        c1 --> bn1[BN + ReLU]
+        bn1 --> c2["3x3 卷积, 通道 C"]
+        c2 --> bn2[BN]
+    end
+
+    subgraph BN [Bottleneck: 用于 ResNet-50 / 101 / 152]
+        direction TB
+        in2[输入通道 4C] --> b1["1x1 卷积, 通道 C (降维 4 倍)"]
+        b1 --> bn_b1[BN + ReLU]
+        bn_b1 --> b2["3x3 卷积, 通道 C (轻量空间滤波)"]
+        b2 --> bn_b2[BN + ReLU]
+        bn_b2 --> b3["1x1 卷积, 通道 4C (升维恢复)"]
+        b3 --> bn_b3[BN]
+    end
+
+    BB ~~~ BN
+```
+
+- **BasicBlock（双层直列）**：每个残差分支由两个连续的 $3 \times 3$ 卷积组成，输入与输出通道数相等。结构平实对称，适用于 ResNet-18 与 ResNet-34 等层数较浅的场景。
+- **Bottleneck（三层沙漏）**：当层数扩展到 50 层以上时，连续堆叠 $3 \times 3$ 卷积的参数量和计算量过大。Bottleneck 模块采用“$1 \times 1$ 降维 $\to$ $3 \times 3$ 空间卷积 $\to$ $1 \times 1$ 升维”的三层结构：先通过 $1 \times 1$ 卷积把高维通道数压缩为原本的四分之一，在低维空间完成核心的 $3 \times 3$ 空间特征提取，最后再用 $1 \times 1$ 卷积把通道维度恢复。这种沙漏设计将单模块的浮点计算量大幅削减，使得百层甚至上百层的超深网络在工程上具备可承受的运行效率。
+
+## 归一化与残差连接怎样配合
+
+在现代残差网络中，归一化（BN）与残差连接并不是割裂并存的两个独立模块，而是紧密咬合在同一个计算单元里。卷积（Conv）、归一化（BN）、激活函数（ReLU）以及逐元素加法（Addition）这四类算子的组织次序，直接决定了残差块的优化表现。
+
+学术界对此经历了从 **Post-activation** 到 **Pre-activation** 的结构演进。
+
+![Post-activation 与 pre-activation 的结构对比：(a) 原始 ResNet-v1 在逐元素相加之后仍有一层 ReLU（橙色），捷径上的恒等梯度回传时会被它的门控截断；(b) ResNet-v2 把 BN 与 ReLU 全部移入残差分支内部，相加之后是纯恒等直通，$\partial x_{l+1}/\partial x_l = I + J_{F_l}$ 中的单位项不再被任何算子破坏](/img/dl_img/cnn/resnet-post-pre-activation.png)
+
+### 结构次序的并排对比
+
+我们将两者的具体运算路径整理如下：
+
+| 计算环节 | Post-activation (ResNet-v1 原始方案) | Pre-activation (ResNet-v2 改进方案) |
+| :--- | :--- | :--- |
+| **残差分支入口** | 直接接收原始输入 $x_l$ | 先对输入执行归一化与激活：$\text{ReLU}(\text{BN}(x_l))$ |
+| **残差分支内部** | $\text{Conv} \to \text{BN} \to \text{ReLU} \to \text{Conv} \to \text{BN}$ | $\text{BN} \to \text{ReLU} \to \text{Conv} \to \text{BN} \to \text{ReLU} \to \text{Conv}$ |
+| **逐元素相加节点** | $x_l + F_l(x_l)$ | $x_l + F_l(\text{ReLU}(\text{BN}(x_l)))$ |
+| **相加后的操作** | **紧接一层外部激活**：$x_{l+1} = \text{ReLU}(x_l + F_l(x_l))$ | **没有任何后续算子**：直接输出 $x_{l+1}$ |
+
+### 算子位置对恒等流与梯度的影响机制
+
+这两者看似只是微小的顺序置换，却在反向传播和数值分布上产生了深刻的物理差异：
+
+#### 恒等梯度的穿透性差异
+
+在 Post-activation 中，捷径上的恒等流在相加之后，必须穿过一道 ReLU 门控。在反向传播时，根据复合求导法则，局部梯度的表达式为：
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \text{diag}(\mathbf{1}_{x_l + F_l(x_l) > 0}) \cdot (I + J_{F_l})$$
+
+如果该位置的相加和小于零，外部 ReLU 的导数为 0，那么前括号内的单位矩阵 $I$ 就会被乘以 0。当几百个残差块级联时，捷径上的无损传递通道被大量零门控截断，恒等路径不再“完全无阻”。
+
+而在 Pre-activation 中，加法节点位于模块的最外层，两路信号相加之后不再经过任何非线性算子。此时反向梯度的穿透式严格遵循：
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = I + J_{F_l}$$
+
+单位项 $I$ 前面不再有任何二值门控矩阵的阻挡，真正实现了从最深层到最浅层的无损信号穿透。这也正是 He 等人能够成功将 ResNet 拓展至 1001 层且依然平稳收敛的关键所在。
+
+#### 送入卷积层的输入特征质量差异
+
+- 在 Post-activation 中，送入下一个残差块的主干特征经过了 ReLU 的非负截断，数值分布呈现非对称的半单边形态；
+- 在 Pre-activation 中，BN 被前置到了残差分支内部的第一位。送入每一个残差分支卷积核的特征张量，都已经过 BN 重新调整为零均值与单位方差的标准尺度，残差分支内部权重的优化条件得到了直接的保障。
+
+至此，层内的数值归一化控制与层间的残差拓扑结构在 Pre-activation 架构中完全融为一体：**BN 负责把送入每个非线性分支的特征尺度规范在平滑区域内，而纯净的残差加法节点则构筑了一条纵贯全网、毫无阻碍的恒等信息与梯度高速公路**。
+
+## 总结
+
+让深层卷积神经网络变得容易训练，本质上是在解决连续多层变换下的优化可达性问题：
+
+1. **动机与鸿沟**：加深网络的出发点在于扩展假设空间容量与建立自底向上的层级语义表示。但“理论上存在最优解”不等于“基于梯度的优化器能找到该解”。
+2. **层内归一化（以 BN 为核心）**：通过在 $(N, H, W)$ 维度上统计均值与方差，将特征拉回稳定的数值尺度，并配合可学习的 $\gamma, \beta$ 仿射参数保留表征自由度。其本质效益在于平滑损失超曲面、稳定梯度方向。LN 与 GN 则通过调整统计维度集合，消除了对 batch 尺寸的依赖。
+3. **层间残差连接（以 $H(x) = x + F(x)$ 为核心）**：通过将逼近目标重构为残差差量，使恒等映射的构造在权重衰减先验下退化为简单的“将残差推向全零”，从而化解了深层退化问题。
+4. **两者的协同（Pre-activation）**：通过将 BN 与激活函数移入残差分支内部、保持加法节点之后的纯净直通，网络同时获得了层内数值尺度的稳定控制与层间跨越数百层的纯净恒等梯度穿透。
+
+---
+
+## 附录 A：残差梯度反向传播的详细推导
+
+为了便于读者核对第五节与第六节中的梯度公式，本附录给出理想残差块与含后激活残差块的逐层推导过程。
+
+### 纯恒等残差块的雅可比展开
+
+考虑无后激活残差块的前向递推关系：
+
+$$x_{l+1} = x_l + F_l(x_l, \mathcal{W}_l)$$
+
+对于跨越多个残差单元的深层特征 $x_L$（$L > l$）：
+
+$$x_L = x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+设标量总损失为 $\mathcal{E}$。根据多变量微积分链式法则：
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \frac{\partial x_L}{\partial x_l}$$
+
+其中求导项 $\frac{\partial x_L}{\partial x_l}$ 为状态变量之间的雅可比矩阵。对加和表达式求导：
+
+$$\frac{\partial x_L}{\partial x_l} = \frac{\partial}{\partial x_l} \left( x_l + \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i) \right) = I + \frac{\partial}{\partial x_l} \sum_{i=l}^{L-1} F_i(x_i, \mathcal{W}_i)$$
+
+代入总损失梯度式中，即得：
+
+$$\frac{\partial \mathcal{E}}{\partial x_l} = \frac{\partial \mathcal{E}}{\partial x_L} \left( I + \sum_{i=l}^{L-1} \frac{\partial F_i}{\partial x_l} \right)$$
+
+只要括号内的求和项不退化为 $-I$，梯度的单位项 $I$ 就始终能把深层误差信号 $\frac{\partial \mathcal{E}}{\partial x_L}$ 直接无阻传回浅层 $x_l$。
+
+### 含后激活（Post-activation）时的门控截断推导
+
+在原始 Post-activation 架构中，前向计算为：
+
+$$z_l = x_l + F_l(x_l, \mathcal{W}_l), \quad x_{l+1} = \sigma(z_l)$$
+
+其中 $\sigma(z) = \max(0, z)$ 为逐元素 ReLU。此时局部雅可比矩阵变为：
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \frac{\partial x_{l+1}}{\partial z_l} \frac{\partial z_l}{\partial x_l}$$
+
+因为 $\sigma$ 是逐元素非线性激活，其雅可比矩阵为对角阵：
+
+$$\frac{\partial x_{l+1}}{\partial z_l} = \text{diag}(\sigma'(z_l)) = \text{diag}(\mathbf{1}_{z_l > 0})$$
+
+而 $\frac{\partial z_l}{\partial x_l} = I + J_{F_l}$。两项相乘得：
+
+$$\frac{\partial x_{l+1}}{\partial x_l} = \text{diag}(\mathbf{1}_{z_l > 0}) \cdot (I + J_{F_l})$$
+
+当连续跨越多个单元级联求导时，雅可比矩阵连乘为：
+
+$$\frac{\partial x_L}{\partial x_l} = \prod_{i=l}^{L-1} \left( \text{diag}(\mathbf{1}_{z_i > 0}) \cdot (I + J_{F_i}) \right)$$
+
+这证明了在 Post-activation 中，恒等直通通道在每一步都会被二值门控对角阵乘以权重，无法像纯恒等那样直接展开为加性累加和。
+
+---
+
+## 附录 B：残差块最小实现与结构核对
+
+本附录提供一组轻量、可自闭环运行的 PyTorch 代码，包含 Post-activation（经典 ResNet-v1）与 Pre-activation（ResNet-v2）两种残差块结构。代码用于核对：
+
+1. 恒等捷径与投影捷径的张量形状匹配；
+2. 卷积、BN 与激活在两种拓扑下的位置摆放；
+3. 训练模式与推理模式下 BN 的行为切换。
+
+```python
+import torch
+import torch.nn as nn
+
+
+class PostActResidualBlock(nn.Module):
+    """经典 Post-activation 残差块 (ResNet-v1 结构)
+    运算顺序: Conv -> BN -> ReLU -> Conv -> BN -> (+) -> ReLU
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        # 尺寸对齐捷径
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(
+                    in_channels,
+                    out_channels,
+                    kernel_size=1,
+                    stride=stride,
+                    bias=False,
+                ),
+                nn.BatchNorm2d(out_channels),
+            )
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.shortcut(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        out = out + identity
+        out = self.relu(out)  # 相加之后再激活 (后激活)
+        return out
+
+
+class PreActResidualBlock(nn.Module):
+    """改进型 Pre-activation 残差块 (ResNet-v2 结构)
+    运算顺序: BN -> ReLU -> Conv -> BN -> ReLU -> Conv -> (+) [加法后无任何算子]
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
+        super().__init__()
+        self.bn1 = nn.BatchNorm2d(in_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+
+        # 预激活结构中的投影捷径直接采用 1x1 卷积完成对齐
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel_size=1,
+                stride=stride,
+                bias=False,
+            )
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.shortcut(x)
+
+        # 激活与归一化被前置在残差分支内部
+        out = self.bn1(x)
+        out = self.relu(out)
+        out = self.conv1(out)
+
+        out = self.bn2(out)
+        out = self.relu(out)
+        out = self.conv2(out)
+
+        # 纯净的逐元素相加, 后面没有任何截断算子
+        out = out + identity
+        return out
+
+
+if __name__ == "__main__":
+    # 模拟输入特征: batch=2, 通道=64, 分辨率=32x32
+    x = torch.randn(2, 64, 32, 32)
+
+    print("=== 1. 核对 Post-activation 残差块形状 ===")
+    post_block_id = PostActResidualBlock(64, 64, stride=1)
+    post_block_down = PostActResidualBlock(64, 128, stride=2)
+    out_post_id = post_block_id(x)
+    out_post_down = post_block_down(x)
+    print(f"恒等残差块输出形状: {list(out_post_id.shape)} (期望: [2, 64, 32, 32])")
+    print(f"下采样残差块输出形状: {list(out_post_down.shape)} (期望: [2, 128, 16, 16])")
+    assert list(out_post_id.shape) == [2, 64, 32, 32]
+    assert list(out_post_down.shape) == [2, 128, 16, 16]
+
+    print("\n=== 2. 核对 Pre-activation 残差块形状 ===")
+    pre_block_id = PreActResidualBlock(64, 64, stride=1)
+    pre_block_down = PreActResidualBlock(64, 128, stride=2)
+    out_pre_id = pre_block_id(x)
+    out_pre_down = pre_block_down(x)
+    print(f"恒等残差块输出形状: {list(out_pre_id.shape)} (期望: [2, 64, 32, 32])")
+    print(f"下采样残差块输出形状: {list(out_pre_down.shape)} (期望: [2, 128, 16, 16])")
+    assert list(out_pre_id.shape) == [2, 64, 32, 32]
+    assert list(out_pre_down.shape) == [2, 128, 16, 16]
+
+    print("\n=== 3. 核对 BatchNorm 在训练与推理模式的行为切换 ===")
+    bn = nn.BatchNorm2d(64)
+    bn.train()
+    _ = bn(x)
+    print(f"训练前向后，running_mean 均值是否非零: {not torch.allclose(bn.running_mean, torch.zeros(64))}")
+    
+    bn.eval()
+    x_single = torch.randn(1, 64, 32, 32)
+    out_eval = bn(x_single)
+    print(f"eval 模式下单样本 (batch=1) 前向顺利完成，输出形状: {list(out_eval.shape)}")
+    print("全部核对通过。")
+```

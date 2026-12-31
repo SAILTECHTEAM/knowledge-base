@@ -1,0 +1,53 @@
+---
+sidebar_position: 1
+title: "Overview"
+description: "Foundational material for deep learning: architecture-level fundamentals that the applied tracks build on."
+---
+
+# Overview
+
+Applied tracks — detection, segmentation, generative modelling — inherit most of their behaviour from the architecture they are built on. A detector does not choose its own backbone; a segmentation model does not decide how its features are downsampled. Those choices are made at the level of the building block, and they propagate all the way to the final metric.
+
+This section holds that level. It documents the mechanisms a working engineer has to reason about explicitly: what an operator computes, what it costs, and how it fails. Every series here is written to be read before an applied series, not alongside it.
+
+## Tracks
+
+| Series | Scope | Articles |
+| :--- | :--- | :--- |
+| **[Convolutional Neural Networks](./cnn)** | The convolution operator, feature construction, network assembly, and the training pipeline around it | 11 |
+| **[Loss Functions](./loss-functions)** | Losses as selectors of conditional statistics, then as redesigned risk when those assumptions break | 9 |
+
+## Convolutional Neural Networks
+
+The CNN track covers the full path from a single convolution to a trained classifier:
+
+1. **The operator.** Where the convolution formula comes from, why implementations compute cross-correlation, what local connectivity and weight sharing buy, and how the same computation is expressed in code and executed on a GPU.
+2. **Feature construction.** Downsampling and aliasing, classification heads, efficient convolution blocks, channel attention, and multi-scale fusion — the operators that turn a stack of convolutions into representations worth classifying.
+3. **Network assembly.** Normalization and residual connections, and the stage-level organisation and scaling of a backbone.
+4. **The training pipeline.** Data splitting, preprocessing, augmentation, and regularization — the parts that determine whether a measured result means anything.
+
+:::tip[Reading Order]
+Read the series sequentially. The articles are ordered by dependency: downsampling assumes the convolution operator, efficient blocks assume multi-channel cost accounting, and the training articles assume the network topology discussed in the assembly part.
+:::
+
+## Loss Functions
+
+The loss-function track treats a loss as a decision rule, not as a framework API:
+
+1. **Conditional statistics.** Under i.i.d. pointwise supervision, the loss selects a statistic of $P(Y \mid X=x)$ — mean, median, quantile, or a calibrated posterior.
+2. **Redesigned risk.** When the evaluation metric is not pointwise, the sample pool is skewed, or outputs are sequences, sets, relations, or implicit densities, the series switches to surrogate metrics, reweighting, alignment, contrastive geometry, likelihood bounds, and multi-objective composition.
+
+:::tip[Reading Order]
+Read the [overview](./loss-functions) first. Articles 1–2 stay inside the statistic-selector view; articles 3–9 each break one assumption of that view.
+:::
+
+## Downstream Tracks
+
+Once the fundamentals are in place, the applied tracks in this knowledge base build on them directly:
+
+- [Analyzing the YOLO Series](../cv/object-detection/yolo-series) — how single-stage detectors evolved, and how backbone, neck, and head design decisions propagate into detection accuracy and latency.
+- [Deconstructing Object Detection](../cv/object-detection/deconstruction) — the component-level analysis of detection systems, from prediction carriers to neck architecture.
+
+:::note[Scope]
+This section documents architecture and training mechanics. Framework-level APIs, deployment formats, and inference optimization are covered under [Model Files](../fundamental).
+:::
