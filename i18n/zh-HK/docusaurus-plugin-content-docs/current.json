@@ -162,5 +162,9 @@
   "sidebar.tutorialSidebar.category.Model Files": {
     "message": "模型文件",
     "description": "The label for category 'Model Files' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Analyzing the DETR Series": {
+    "message": "DETR 系列解析",
+    "description": "The label for category 'Analyzing the DETR Series' in sidebar 'tutorialSidebar'"
   }
 }
